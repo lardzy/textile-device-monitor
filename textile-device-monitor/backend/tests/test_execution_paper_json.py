@@ -7,7 +7,7 @@ import pytest
 from app.execution.models import ExecutionNodeRun, ExecutionRun, ExecutionHumanTask, ExecutionTaskSnapshotCache
 from app.execution.v2.data_handlers import python_test
 from app.execution.v2.designer import compile_document
-from workflow_native_helpers import environment, stage, publish, run, drain
+from workflow_native_helpers import environment, stage, publish, run, drain, request
 from native_io_helpers import NUMBER, task_snapshot, paper_file, write_paper_file
 from tests.test_execution_connector_operations import operation_env, receipt
 
@@ -63,6 +63,30 @@ def test_form_only_requests_missing_business_values():
     for key in ('sample_identity','judge_basis','judgement','standard_value'):
         assert result['form_schema']['properties'][key]['minLength']==1
     assert result['defaults']['standard_value']=='木浆'
+    assert result['form_schema']['properties']['standard_value']['default'] == '木浆'
+    assert 'sample_identity' not in result['defaults']
+
+
+@pytest.mark.parametrize('identity, count, expected', [
+    (None, 1, ''), ('　 ', 2, ''), ('牛皮纸', 2, '牛皮纸'),
+])
+def test_judgement_registration_uses_only_task_identity(identity, count, expected):
+    item = selected(judgement=1)
+    item['metadata']['project'].update(sample_identify=identity, check_count=count)
+    prepared = trial('prepare_form', {'selected': item})
+    schema = prepared['form_schema']
+    if expected:
+        assert prepared['defaults']['sample_identity'] == expected
+        assert schema['properties']['sample_identity']['enum'] == [expected]
+        assert schema['properties']['sample_identity']['default'] == expected
+    else:
+        assert 'sample_identity' not in schema['properties']
+        assert 'sample_identity' not in prepared['defaults']
+    assert set(schema['required']) == set(schema['properties'])
+    form = {**prepared['defaults'], 'judge_basis': '委托要求', 'judgement': '合格'}
+    result = trial('registration', {'inspection_number': NUMBER, 'selected': item, 'form': form})
+    assert result['record']['header']['sample_description'] == expected
+    assert result['record']['header']['total_judge'] == '合格'
 
 
 @pytest.mark.parametrize('extension',['.xls','.xlsx'])
@@ -110,7 +134,8 @@ def test_clean_environment_runs_portable_json_without_rules_or_legacy_nodes(envi
     DOCUMENT_PATH,
     Path(__file__).parents[2] / 'docs/execution-v2/examples/paper-fiber-v2.json',
 ])
-def test_complete_portable_document_only_needs_root_and_credential(operation_env, monkeypatch, portable_path):
+@pytest.mark.parametrize('needs_judgement', [False, True])
+def test_complete_portable_document_only_needs_root_and_credential(operation_env, monkeypatch, portable_path, needs_judgement):
     from datetime import timedelta
     from app.config import settings
     from app.execution.connector_original_records import UPLOAD, REVIEW, ENTRY
@@ -126,7 +151,8 @@ def test_complete_portable_document_only_needs_root_and_credential(operation_env
     monkeypatch.setattr(settings, 'EXECUTION_LEGACY_SPECIAL_WOOL_WRITE_ENABLED', True)
     cache = env.db.get(ExecutionTaskSnapshotCache, NUMBER)
     snapshot = deepcopy(cache.snapshot)
-    snapshot['projects'][0]['sample_identify'] = None
+    snapshot['projects'][0].update(sample_identify=None, give_judgement=int(needs_judgement),
+                                   check_count=2 if needs_judgement else 1)
     cache.snapshot = snapshot
     env.db.commit()
     paper_file(env, suffix='.xls', value='木浆、竹浆')
@@ -147,6 +173,14 @@ def test_complete_portable_document_only_needs_root_and_credential(operation_env
     query.ready_at = utcnow() - timedelta(seconds=1)
     env.db.commit()
     drain(env)
+    if needs_judgement:
+        task = env.db.query(ExecutionHumanTask).filter_by(run_id=record['id'], status='open').one()
+        assert set(task.form_schema['required']) == {'judge_basis', 'judgement', 'standard_value'}
+        request(env, 'POST', f'v1/human-tasks/{task.id}/submit', {
+            'revision': task.revision,
+            'data': {'judge_basis': '委托要求', 'judgement': '合格', 'standard_value': '标准值'},
+        })
+        drain(env)
     for ref, builder in [(UPLOAD, upload_receipt), (REVIEW, review_receipt), (ENTRY, receipt)]:
         env.db.expire_all()
         pending = env.db.query(ExecutionExternalOperation).filter_by(status='approved').one()
@@ -154,6 +188,10 @@ def test_complete_portable_document_only_needs_root_and_credential(operation_env
             supported_operation_types={ref, pending.request_summary['operation_type']})
         assert claim is not None
         operation, attempt, _ = claim
+        if ref == ENTRY:
+            header = operation.request_summary['final_entry_package']['generic_record']['header']
+            assert header['sample_description'] == ''
+            assert header['total_judge'] == ('合格' if needs_judgement else '')
         record_external_attempt_stage(env.db, attempt_id=attempt.id, bridge_id='portable-acceptance', stage=_operation_stage_profile(operation)[2])
         env.db.commit()
         complete_external_attempt(env.db, attempt_id=attempt.id, bridge_id='portable-acceptance', receipt=builder(operation))
@@ -164,5 +202,6 @@ def test_complete_portable_document_only_needs_root_and_credential(operation_env
     assert env.db.get(ExecutionRun, record['id']).status == 'completed', [(n.node_id,n.status,n.error_message) for n in nodes]
     assert len(nodes) == 14 and all(n.status == 'succeeded' for n in nodes)
     assert env.db.query(ExecutionExternalOperation).count() == 3
-    assert env.db.query(ExecutionProjectRule).count() == env.db.query(ExecutionHumanTask).count() == 0
+    assert env.db.query(ExecutionProjectRule).count() == 0
+    assert env.db.query(ExecutionHumanTask).filter_by(run_id=record['id']).count() == int(needs_judgement)
     assert json.loads(portable_path.read_text()) == original

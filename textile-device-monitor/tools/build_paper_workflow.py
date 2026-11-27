@@ -35,7 +35,8 @@ def build():
     PRESETS.clear()
     registry = get_installed_registry()
     document = starter_document()
-    document['release'].update(slug='paper-fiber-v2',name='纸浆纤维鉴别',category_key='other',description='原始 Excel 读取、必要选择、上传复核及登记；全部业务规则可编辑。')
+    document['release'].update(slug='paper-fiber-v2',name='纸浆纤维鉴别',category_key='other',description='原始 Excel 读取、必要选择、上传复核及登记；全部业务规则可编辑。',
+                               release_version=17, release_note='任务单未提供样品识别时留空登记，判定字段按任务要求填写。')
     document['resources']={'root_slots':[{'slot_id':'paper_fiber_records','name':'纸浆原始记录目录','access':'read','required':True}], 'credential_slots':[{'slot_id':'inspection','name':'检务账号','connector_id':'legacy_fibrecheck','credential_kind':'password','required':True}], 'rule_slots':[], 'role_slots':[]}
     query=node('task','查询检务任务','connector.query',{'query_ref':'legacy_fibrecheck.task_snapshot.get@1','wait_until_ready':True,'wait_timeout_seconds':120,'retry_interval_seconds':2},{'inspection_number':'$.inputs.inspection_number','refresh':True},2)
     files=node('files','查询文件索引','file.query',{'root_slot':'paper_fiber_records','extensions':['.xls','.xlsx'],'recent_days':None,'limit':1000,'sort':'modified_desc','projection':['id','root_id','relative_path','name','suffix','size','modified_at','fingerprint','metadata']},{'inspection_number':'$.inputs.inspection_number'},2)
@@ -97,8 +98,8 @@ def build():
             return {'items':items,'read_errors':errors}
     ''', {'snapshot':O,'rows':A,'rules':obj({'project_names':{'type':'array','items':S},'methods':{'type':'array','items':S},'percent_pattern':S,'percent_unit':S})}, {'items':candidate_schema,'read_errors':A}, {'snapshot':output('task','snapshot'),'rows':output('read','items'),'rules':{'project_names':['纸、纸板和纸浆纤维鉴别分析'],'methods':['GB/T 4688-2020'],'percent_pattern':r'(?<![\w.])100(?:\.0+)?(?![\w.])','percent_unit':'%'}})
     select=node('select','选择原始记录与项目','human.select',{'title':'选择原始记录与项目','item_kind':'artifact','min_selected':1,'max_selected':1,'require_primary':True,'auto_submit_single_candidate':True},{'items':output('candidates','items'),'context':{'读取错误':output('candidates','read_errors')}},2)
-    form_properties={key:{**S,'title':title} for key,title in [('sample_identity','样品标识'),('judge_basis','判定依据'),('judgement','判定结果'),('standard_value','标准值')]}
-    form_schema=obj(form_properties)
+    form_properties={key:{**S,'title':title} for key,title in [('sample_identity','样品识别'),('judge_basis','判定依据'),('judgement','判定结果'),('standard_value','标准值')]}
+    form_schema={'type':'object', 'properties':form_properties, 'additionalProperties':False}
     prepare=python_node('prepare_form','纸浆 · 准备必要输入',r'''
         import re
         import unicodedata
@@ -106,22 +107,22 @@ def build():
             project = inputs['selected']['metadata']['project']
             raw = unicodedata.normalize('NFKC', str(project.get('sample_identify') or '')).strip()
             choices = list(dict.fromkeys([x.strip() for x in re.split(inputs['rules']['identity_separator'],raw) if x.strip()]))
-            fields = {'sample_identity':{'type':'string','title':'样品标识'},
-                      'judge_basis':{'type':'string','title':'判定依据'},
-                      'judgement':{'type':'string','title':'判定结果'},
-                      'standard_value':{'type':'string','title':'标准值'}}
-            defaults = dict.fromkeys(fields,'')
-            if len(choices) == 1:
-                defaults['sample_identity'] = choices[0]
+            fields = {}
+            defaults = {}
             if choices:
-                fields['sample_identity']['enum'] = choices
-            if len(choices) > 1 or project['check_count'] > 1:
-                fields['sample_identity']['minLength'] = 1
+                fields['sample_identity'] = {'type':'string','title':'样品识别','enum':choices,'minLength':1,
+                                             'description':'选择任务单中与本次登记对应的样品识别。'}
+                if len(choices) == 1:
+                    defaults['sample_identity'] = choices[0]
             if project.get('give_judgement'):
-                for key in ('judge_basis','judgement','standard_value'):
-                    fields[key]['minLength'] = 1
+                fields.update({
+                    'judge_basis': {'type':'string','title':'判定依据','minLength':1},
+                    'judgement': {'type':'string','title':'判定结果','minLength':1,'enum':inputs['rules']['judgements']},
+                    'standard_value': {'type':'string','title':'标准值','minLength':1},
+                })
                 defaults['standard_value'] = inputs['selected']['metadata']['standard']
-                fields['judgement']['enum'] = inputs['rules']['judgements']
+            for key, value in defaults.items():
+                fields[key]['default'] = value
             return {'form_schema':{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False},
                     'defaults':defaults,'context':{'选择的记录':inputs['selected']['label'], '原始结果':inputs['selected']['metadata']['result']}}
     ''',{'selected':O,'rules':obj({'identity_separator':S,'judgements':{'type':'array','items':S}})}, {'form_schema':O,'defaults':form_schema,'context':O}, {'selected':output('select','primary_item'),'rules':{'identity_separator':r'[、,，;；\r\n]+','judgements':['合格','不合格']}})
@@ -134,10 +135,10 @@ def build():
         def main(inputs):
             data = inputs['selected']['metadata']
             project, form = data['project'], inputs['form']
-            if project.get('give_judgement') and not all(form[key].strip() for key in ('judge_basis','judgement','standard_value')):
+            if project.get('give_judgement') and not all(form.get(key, '').strip() for key in ('judge_basis','judgement','standard_value')):
                 raise ValueError('本项目要求判定，请补充依据、结果和标准值')
             header = dict.fromkeys(('grade','unit','judge_basis','test_method','sample_description','standard_type','report_check_item_name','attach_info','remark','total_judge'),'')
-            header.update(unit=data['unit'], test_method=project['check_method'],sample_description=form['sample_identity'])
+            header.update(unit=data['unit'], test_method=project['check_method'],sample_description=form.get('sample_identity', ''))
             if project.get('give_judgement'):
                 header.update(judge_basis=form['judge_basis'],total_judge=form['judgement'])
             detail = {'standard_location':'','standard_value':form['standard_value'] if project.get('give_judgement') else '', 'real_location':'','real_value':data['result']}
@@ -160,6 +161,7 @@ def build():
 if __name__ == '__main__':
     doc=build()
     (RESOURCE/'workflows').mkdir(exist_ok=True)
-    for path,value in [(RESOURCE/'workflows/paper-fiber-v2.json',doc),(RESOURCE/'python-presets.json',PRESETS)]:
+    example = Path(__file__).resolve().parents[1] / 'docs/execution-v2/examples/paper-fiber-v2.json'
+    for path,value in [(RESOURCE/'workflows/paper-fiber-v2.json',doc),(RESOURCE/'python-presets.json',PRESETS),(example,doc)]:
         path.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
     print('Built portable paper workflow and',len(PRESETS),'copy-on-add Python presets')

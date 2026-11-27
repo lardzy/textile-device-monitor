@@ -508,7 +508,7 @@
         "config": {
           "runtime_version": 1,
           "timeout_seconds": 5,
-          "code": "import re\nimport unicodedata\ndef main(inputs):\n    project = inputs['selected']['metadata']['project']\n    raw = unicodedata.normalize('NFKC', str(project.get('sample_identify') or '')).strip()\n    choices = list(dict.fromkeys([x.strip() for x in re.split(inputs['rules']['identity_separator'],raw) if x.strip()]))\n    fields = {'sample_identity':{'type':'string','title':'样品标识'},\n              'judge_basis':{'type':'string','title':'判定依据'},\n              'judgement':{'type':'string','title':'判定结果'},\n              'standard_value':{'type':'string','title':'标准值'}}\n    defaults = dict.fromkeys(fields,'')\n    if len(choices) == 1:\n        defaults['sample_identity'] = choices[0]\n    if choices:\n        fields['sample_identity']['enum'] = choices\n    if len(choices) > 1 or project['check_count'] > 1:\n        fields['sample_identity']['minLength'] = 1\n    if project.get('give_judgement'):\n        for key in ('judge_basis','judgement','standard_value'):\n            fields[key]['minLength'] = 1\n        defaults['standard_value'] = inputs['selected']['metadata']['standard']\n        fields['judgement']['enum'] = inputs['rules']['judgements']\n    return {'form_schema':{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False},\n            'defaults':defaults,'context':{'选择的记录':inputs['selected']['label'], '原始结果':inputs['selected']['metadata']['result']}}\n",
+          "code": "import re\nimport unicodedata\ndef main(inputs):\n    project = inputs['selected']['metadata']['project']\n    raw = unicodedata.normalize('NFKC', str(project.get('sample_identify') or '')).strip()\n    choices = list(dict.fromkeys([x.strip() for x in re.split(inputs['rules']['identity_separator'],raw) if x.strip()]))\n    fields = {}\n    defaults = {}\n    if choices:\n        fields['sample_identity'] = {'type':'string','title':'样品识别','enum':choices,'minLength':1,\n                                     'description':'选择任务单中与本次登记对应的样品识别。'}\n        if len(choices) == 1:\n            defaults['sample_identity'] = choices[0]\n    if project.get('give_judgement'):\n        fields.update({\n            'judge_basis': {'type':'string','title':'判定依据','minLength':1},\n            'judgement': {'type':'string','title':'判定结果','minLength':1,'enum':inputs['rules']['judgements']},\n            'standard_value': {'type':'string','title':'标准值','minLength':1},\n        })\n        defaults['standard_value'] = inputs['selected']['metadata']['standard']\n    for key, value in defaults.items():\n        fields[key]['default'] = value\n    return {'form_schema':{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False},\n            'defaults':defaults,'context':{'选择的记录':inputs['selected']['label'], '原始结果':inputs['selected']['metadata']['result']}}\n",
           "input_schema": {
             "type": "object",
             "properties": {
@@ -554,7 +554,7 @@
                 "properties": {
                   "sample_identity": {
                     "type": "string",
-                    "title": "样品标识"
+                    "title": "样品识别"
                   },
                   "judge_basis": {
                     "type": "string",
@@ -569,12 +569,6 @@
                     "title": "标准值"
                   }
                 },
-                "required": [
-                  "sample_identity",
-                  "judge_basis",
-                  "judgement",
-                  "standard_value"
-                ],
                 "additionalProperties": false
               },
               "context": {
@@ -617,7 +611,7 @@
             "properties": {
               "sample_identity": {
                 "type": "string",
-                "title": "样品标识"
+                "title": "样品识别"
               },
               "judge_basis": {
                 "type": "string",
@@ -632,12 +626,6 @@
                 "title": "标准值"
               }
             },
-            "required": [
-              "sample_identity",
-              "judge_basis",
-              "judgement",
-              "standard_value"
-            ],
             "additionalProperties": false
           },
           "auto_submit_complete": true
@@ -660,7 +648,7 @@
         "config": {
           "runtime_version": 1,
           "timeout_seconds": 5,
-          "code": "def main(inputs):\n    data = inputs['selected']['metadata']\n    project, form = data['project'], inputs['form']\n    if project.get('give_judgement') and not all(form[key].strip() for key in ('judge_basis','judgement','standard_value')):\n        raise ValueError('本项目要求判定，请补充依据、结果和标准值')\n    header = dict.fromkeys(('grade','unit','judge_basis','test_method','sample_description','standard_type','report_check_item_name','attach_info','remark','total_judge'),'')\n    header.update(unit=data['unit'], test_method=project['check_method'],sample_description=form['sample_identity'])\n    if project.get('give_judgement'):\n        header.update(judge_basis=form['judge_basis'],total_judge=form['judgement'])\n    detail = {'standard_location':'','standard_value':form['standard_value'] if project.get('give_judgement') else '', 'real_location':'','real_value':data['result']}\n    keys = ('project_key','task_check_item_id','check_item_id','check_item_no','check_item_name','check_method','seq_num','check_count')\n    return {'inspection_number':inputs['inspection_number'],'project':{key:project[key] for key in keys},\n            'source':data['source'],'sha256':data['sha256'],'business_fields':inputs['business_fields'],\n            'expected_existing_register_count':project['register_count'], 'record':{'header':header,'details':[detail]}}\n",
+          "code": "def main(inputs):\n    data = inputs['selected']['metadata']\n    project, form = data['project'], inputs['form']\n    if project.get('give_judgement') and not all(form.get(key, '').strip() for key in ('judge_basis','judgement','standard_value')):\n        raise ValueError('本项目要求判定，请补充依据、结果和标准值')\n    header = dict.fromkeys(('grade','unit','judge_basis','test_method','sample_description','standard_type','report_check_item_name','attach_info','remark','total_judge'),'')\n    header.update(unit=data['unit'], test_method=project['check_method'],sample_description=form.get('sample_identity', ''))\n    if project.get('give_judgement'):\n        header.update(judge_basis=form['judge_basis'],total_judge=form['judgement'])\n    detail = {'standard_location':'','standard_value':form['standard_value'] if project.get('give_judgement') else '', 'real_location':'','real_value':data['result']}\n    keys = ('project_key','task_check_item_id','check_item_id','check_item_no','check_item_name','check_method','seq_num','check_count')\n    return {'inspection_number':inputs['inspection_number'],'project':{key:project[key] for key in keys},\n            'source':data['source'],'sha256':data['sha256'],'business_fields':inputs['business_fields'],\n            'expected_existing_register_count':project['register_count'], 'record':{'header':header,'details':[detail]}}\n",
           "input_schema": {
             "type": "object",
             "properties": {
@@ -676,7 +664,7 @@
                 "properties": {
                   "sample_identity": {
                     "type": "string",
-                    "title": "样品标识"
+                    "title": "样品识别"
                   },
                   "judge_basis": {
                     "type": "string",
@@ -691,12 +679,6 @@
                     "title": "标准值"
                   }
                 },
-                "required": [
-                  "sample_identity",
-                  "judge_basis",
-                  "judgement",
-                  "standard_value"
-                ],
                 "additionalProperties": false
               },
               "business_fields": {
@@ -1226,8 +1208,8 @@
     "category_key": "other",
     "description": "原始 Excel 读取、必要选择、上传复核及登记；全部业务规则可编辑。",
     "name": "纸浆纤维鉴别",
-    "release_note": "修复租约过期后的迟到回执收尾；保持业务节点和参数不变",
-    "release_version": 16,
+    "release_note": "任务单未提供样品识别时留空登记，判定字段按任务要求填写。",
+    "release_version": 17,
     "slug": "paper-fiber-v2"
   },
   "resources": {
@@ -1255,7 +1237,7 @@
     "algorithm": "sha256",
     "canonicalization": "RFC8785",
     "scope": "document_without_integrity",
-    "digest": "11d453cffb4d965d76f213ca0b1b9e28dce8be3c63e62748d2c3c1e045809032",
+    "digest": "40a8a5ca6017836a59db237d6fac26778903e0724d79988f66f4b4aec4bb7cdd",
     "signatures": []
   }
 }
