@@ -1,0 +1,288 @@
+{
+  "date_local": "2026-12-02",
+  "timezone": "Asia/Shanghai",
+  "hardware": {
+    "os": "macOS 27.2.1 arm64",
+    "chip": "Apple M5 Pro",
+    "unified_memory_gb": 64,
+    "cpu_cores": 18,
+    "gpu_cores": 20
+  },
+  "runtime": {
+    "engine": "llama.cpp b12888 (Metal, all layers, 8192 context, 1 slot)",
+    "source_commit": "713fee7fb05ceb2d5850dece2233019254da2055",
+    "model": "PaddleOCR-VL-1.6 F16 GGUF",
+    "model_revision": "511b09642bb324401f15f97cc23bc67e8f0a291d",
+    "layout": "PP-DocLayoutV3 (CPU)",
+    "layout_revision": "241f8bdfc77a7c7bee915a5057aaee58c235a8d3",
+    "paddlepaddle": "3.3.1",
+    "paddleocr": "3.7.0",
+    "paddlex": "3.7.2"
+  },
+  "entry_point": "Chrome → monitor web → monitor API → adapter → local inference",
+  "sample_sha256": {
+    "inspection.png": "d614339a80e95362e4534e8a40a269de62a1cae0293fbe1305f5b363c4104b13",
+    "merged-table.png": "122d1548d1fa79c74d16cf6f69bffad598977f551e30b2af27f433c373d1a287",
+    "scan.pdf": "567cf5ffa2d0d09c099d947583cc7d5797125e8cdbb749c2ad8d9849c2a42a26",
+    "tilted-sign.jpg": "3e66c59dfe40315cb3a31b809bd391c4236830192027e87910b8aaea760d7ba9"
+  },
+  "accuracy": {
+    "method": "CER = sum(Levenshtein edits) / sum(reference characters); Unicode NFKC, ignore whitespace, case-sensitive. HTML table cells in reading order.",
+    "received_order": [
+      "inspection.png",
+      "merged-table.png",
+      "scan.pdf",
+      "tilted-sign.jpg"
+    ],
+    "errors": [],
+    "batch": {
+      "page_scores": [
+        {
+          "file": "inspection.png",
+          "page_number": 1,
+          "name": "检验单",
+          "processing_seconds": 1.68879,
+          "recognized_text": "纺织样品检验单检验编号：TX-260123样品名称：漂白针叶木浆检验项目：纤维长度实测结果：2.45 mm试验温度： 23.5℃记录日期：2026-11-28",
+          "reference_chars": 78,
+          "edits": 0,
+          "cer": 0.0,
+          "field_hits": [
+            "TX-260123",
+            "漂白针叶木浆",
+            "2.45 mm",
+            "23.5 ℃",
+            "2026-11-28"
+          ],
+          "missing_fields": []
+        },
+        {
+          "file": "merged-table.png",
+          "page_number": 1,
+          "name": "合并表头",
+          "processing_seconds": 1.409029,
+          "recognized_text": "纤维检测结果试样测量记录试样编号长度温度A-011.25 mm20.5 ℃B-023.08 mm21.0 ℃",
+          "reference_chars": 52,
+          "edits": 0,
+          "cer": 0.0,
+          "field_hits": [
+            "试样测量记录",
+            "A-01",
+            "1.25 mm",
+            "20.5 ℃",
+            "B-02",
+            "3.08 mm",
+            "21.0 ℃"
+          ],
+          "missing_fields": [],
+          "tables": [
+            {
+              "rows": [
+                [
+                  "试样测量记录"
+                ],
+                [
+                  "试样编号",
+                  "长度",
+                  "温度"
+                ],
+                [
+                  "A-01",
+                  "1.25 mm",
+                  "20.5 ℃"
+                ],
+                [
+                  "B-02",
+                  "3.08 mm",
+                  "21.0 ℃"
+                ]
+              ],
+              "colspans": [
+                [
+                  "3"
+                ],
+                [
+                  "1",
+                  "1",
+                  "1"
+                ],
+                [
+                  "1",
+                  "1",
+                  "1"
+                ],
+                [
+                  "1",
+                  "1",
+                  "1"
+                ]
+              ],
+              "correct_shape": true,
+              "cell_mismatches": []
+            }
+          ]
+        },
+        {
+          "file": "scan.pdf",
+          "page_number": 1,
+          "name": "样品接收记录",
+          "processing_seconds": 1.38343,
+          "recognized_text": "样品接收记录接收编号：JS-601接收数量：3份送检日期：2026-11-26",
+          "reference_chars": 39,
+          "edits": 0,
+          "cer": 0.0,
+          "field_hits": [
+            "JS-601",
+            "3 份",
+            "2026-11-26"
+          ],
+          "missing_fields": []
+        },
+        {
+          "file": "scan.pdf",
+          "page_number": 2,
+          "name": "检测过程记录",
+          "processing_seconds": 1.472153,
+          "recognized_text": "检测过程记录过程编号：GC-602调湿时间：24 h环境温度： 20.0℃",
+          "reference_chars": 36,
+          "edits": 0,
+          "cer": 0.0,
+          "field_hits": [
+            "GC-602",
+            "24 h",
+            "20.0 ℃"
+          ],
+          "missing_fields": []
+        },
+        {
+          "file": "scan.pdf",
+          "page_number": 3,
+          "name": "现场图像记录",
+          "processing_seconds": 1.377506,
+          "recognized_text": "现场图像记录图像编号：TP-603采集日期：2026-11-28图1 建筑外观",
+          "reference_chars": 38,
+          "edits": 0,
+          "cer": 0.0,
+          "field_hits": [
+            "TP-603",
+            "2026-11-28",
+            "图 1  建筑外观"
+          ],
+          "missing_fields": []
+        },
+        {
+          "file": "tilted-sign.jpg",
+          "page_number": 1,
+          "name": "倾斜路牌照片",
+          "processing_seconds": 1.331878,
+          "recognized_text": "海斯格威铂尔文大酒店打浦路15号洲仕格维花园公寓打浦路252935号",
+          "reference_chars": 36,
+          "edits": 3,
+          "cer": 0.08333333333333333,
+          "field_hits": [
+            "打浦路15号",
+            "打浦路252935号"
+          ],
+          "missing_fields": [
+            "绿洲仕格维花园公寓"
+          ]
+        }
+      ],
+      "reference_chars": 279,
+      "edits": 3,
+      "cer": 0.010752688172043012,
+      "field_hits": 23,
+      "field_count": 24,
+      "field_hit_rate": 0.9583333333333334
+    },
+    "selected": {
+      "page_scores": [
+        {
+          "file": "scan.pdf",
+          "page_number": 3,
+          "name": "现场图像记录",
+          "processing_seconds": 1.045964,
+          "recognized_text": "现场图像记录图像编号：TP-603采集日期：2026-11-28图1 建筑外观",
+          "reference_chars": 38,
+          "edits": 0,
+          "cer": 0.0,
+          "field_hits": [
+            "TP-603",
+            "2026-11-28",
+            "图 1  建筑外观"
+          ],
+          "missing_fields": []
+        }
+      ],
+      "reference_chars": 38,
+      "edits": 0,
+      "cer": 0.0,
+      "field_hits": 3,
+      "field_count": 3,
+      "field_hit_rate": 1.0
+    }
+  },
+  "memory": {
+    "method": "macOS proc_pid_rusage, sampled after all services loaded. Simultaneous aggregate of three processes. Browser, VM and model loading excluded.",
+    "interval_seconds": 0.2,
+    "sample_count": 76,
+    "observation_seconds": 15.074,
+    "simultaneous_peak_mib": {
+      "footprint": 2522.18,
+      "rss": 3746.78
+    },
+    "per_process_peak_mib": {
+      "llama": {
+        "footprint": 1298.27,
+        "rss": 2179.44
+      },
+      "adapter": {
+        "footprint": 1065.1,
+        "rss": 1249.44
+      },
+      "backend": {
+        "footprint": 173.33,
+        "rss": 317.95
+      }
+    }
+  },
+  "microsoft_word": {
+    "batch": {
+      "application": "Microsoft Word",
+      "version": "16.0",
+      "sha256": "0F7B253EFFCBAB490BF986A58C2EAC82CAACCD4587AC08AD5B89AA551AD2BC62",
+      "pages": 6,
+      "tables": 1,
+      "pictures": 1,
+      "has_target_record": true,
+      "has_first_record": true,
+      "rows": 4,
+      "header_cells": 1,
+      "data_cells": 3
+    },
+    "selected": {
+      "application": "Microsoft Word",
+      "version": "16.0",
+      "sha256": "720E9988CFC557440FD6BF098830E61C4AF9A00DEAD7563BC95125A12DA37AAD",
+      "pages": 1,
+      "tables": 0,
+      "pictures": 1,
+      "has_target_record": true,
+      "has_first_record": false
+    }
+  },
+  "selected_page_illustration": {
+    "original_page": 3,
+    "bbox_2d": [
+      106,
+      457,
+      869,
+      857
+    ],
+    "size_px": [
+      763,
+      400
+    ],
+    "identical_rgb_pixels_to_original_crop": true
+  },
+  "cuda_8gb": "not_measured"
+}

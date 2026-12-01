@@ -344,3 +344,37 @@ class AreaJobInstance(Base):
     )
 
     image = relationship("AreaJobImage", back_populates="instances")
+
+
+class OcrBatch(Base):
+    __tablename__ = 'ocr_batches'
+
+    id = Column(String(32), primary_key=True)
+    browser_key = Column(String(64), nullable=True, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class OcrJob(Base):
+    __tablename__ = 'ocr_jobs'
+    __table_args__ = (UniqueConstraint('batch_id', 'upload_index', name='uq_ocr_job_batch_order'),)
+
+    id = Column(String(32), primary_key=True)
+    batch_id = Column(String(32), ForeignKey('ocr_batches.id', ondelete='CASCADE'), nullable=False, index=True)
+    upload_index = Column(Integer, nullable=False)
+    original_filename = Column(String(256), nullable=False)
+    page_range = Column(Text)
+    note = Column(Text)
+    options = Column(JSON_VARIANT, nullable=False)
+    status = Column(String(20), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    started_at = Column(DateTime(timezone=True))
+    finished_at = Column(DateTime(timezone=True))
+    error_code = Column(String(128))
+    error_message = Column(Text)
+    attempt = Column(String(32), nullable=False)
+    lease_until = Column(DateTime(timezone=True))
+    page_numbers = Column(JSON_VARIANT, nullable=False)
+    completed_numbers = Column(JSON_VARIANT, nullable=False)
+    revision = Column(Integer, nullable=False)
+    review = Column(JSON_VARIANT, nullable=False)

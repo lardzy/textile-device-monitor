@@ -1,5 +1,5 @@
 import hashlib
-from datetime import date, datetime, timezone
+from datetime import datetime, time, timezone
 from typing import List, Optional
 
 from sqlalchemy import func, or_, text
@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models import QueueRecord, QueueChangeLog, TaskStatus, Device
 from app.schemas import QueueCreate, PositionChange, QueueClaimRequest
+from app.services.device_tracking import get_stats_timezone
 
 PLACEHOLDER_NAME = "占位人员"
 PLACEHOLDER_CREATE_REMARK = "系统因设备从空闲进入检测中，自动创建占位人员"
@@ -111,8 +112,9 @@ def get_queue_by_device(db: Session, device_id: int) -> List[QueueRecord]:
 def get_queue_by_device_with_logs(db: Session, device_id: int) -> tuple:
     queue = get_queue_by_device(db, device_id)
 
-    today = date.today()
-    start_of_day = datetime.combine(today, datetime.min.time())
+    local_time = datetime.now(get_stats_timezone())
+    midnight = datetime.combine(local_time.date(), time.min, tzinfo=local_time.tzinfo)
+    start_of_day = midnight.astimezone(timezone.utc)
 
     logs = (
         db.query(QueueChangeLog)
@@ -121,7 +123,7 @@ def get_queue_by_device_with_logs(db: Session, device_id: int) -> tuple:
             QueueRecord.device_id == device_id,
             QueueChangeLog.change_time >= start_of_day,
         )
-        .order_by(QueueChangeLog.change_time.desc())
+        .order_by(QueueChangeLog.change_time.desc(), QueueChangeLog.id.desc())
         .limit(50)
         .all()
     )
@@ -177,6 +179,14 @@ def join_queue(db: Session, queue: QueueCreate) -> List[QueueRecord]:
             device_id=queue.device_id,
             position=position,
             created_by_id=queue.created_by_id,
+            change_logs=[
+                QueueChangeLog(
+                    change_type="join",
+                    new_position=position,
+                    changed_by=queue.inspector_name,
+                    changed_by_id=queue.created_by_id,
+                )
+            ],
         )
         db.add(db_queue)
         records.append(db_queue)

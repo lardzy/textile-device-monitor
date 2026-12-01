@@ -1,6 +1,6 @@
 import { BrowserRouter as Router, Routes, Route, useLocation, useNavigate } from 'react-router-dom';
-import { Layout, Menu, Spin } from 'antd';
-import { MonitorOutlined, HistoryOutlined, BarChartOutlined, SettingOutlined, ToolOutlined, ScanOutlined, PieChartOutlined, ApartmentOutlined } from '@ant-design/icons';
+import { Button, Grid, Layout, Menu, Spin } from 'antd';
+import { MenuOutlined, MonitorOutlined, HistoryOutlined, BarChartOutlined, SettingOutlined, ToolOutlined, ScanOutlined, PieChartOutlined, ApartmentOutlined } from '@ant-design/icons';
 import wsClient from './websocket/client';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import {
@@ -68,7 +68,7 @@ const findMenuItemByPath = (pathname) => {
     .find(item => pathname.startsWith(item.path)) || null;
 };
 
-const appRoutes = (
+const AppRoutes = ({ ocrNavigation }) => (
   <Suspense
     fallback={(
       <div style={{ display: 'flex', minHeight: 240, alignItems: 'center', justifyContent: 'center' }}>
@@ -81,7 +81,7 @@ const appRoutes = (
       <Route path="/history" element={<HistoryQuery />} />
       <Route path="/statistics" element={<Statistics />} />
       <Route path="/management" element={<DeviceManagement />} />
-      <Route path="/tools/ocr" element={<OcrTool />} />
+      <Route path="/tools/ocr" element={<OcrTool navigationToggle={ocrNavigation} />} />
       <Route path="/tools/area" element={<AreaShell />}>
         <Route index element={<AreaStartRecognition />} />
         <Route path="tasks" element={<AreaTaskCenter />} />
@@ -117,9 +117,15 @@ const appRoutes = (
 );
 
 function AppLayout() {
-  const [collapsed, setCollapsed] = useState(false);
+  const [menuCollapsed, setMenuCollapsed] = useState(false);
+  const [mobileMonitorCollapsed, setMobileMonitorCollapsed] = useState(true);
   const navigate = useNavigate();
   const location = useLocation();
+  const screens = Grid.useBreakpoint();
+  const isOcrWorkspace = location.pathname === '/tools/ocr';
+  const mobileOcr = isOcrWorkspace && screens.xs;
+  const compactMonitor = (location.pathname === '/' || isOcrWorkspace) && screens.xs;
+  const collapsed = compactMonitor ? mobileMonitorCollapsed : menuCollapsed;
 
   const selectedMenuItem = findMenuItemByPath(location.pathname);
   const selectedKey = selectedMenuItem?.key || 'monitor';
@@ -148,6 +154,7 @@ function AppLayout() {
   const handleMenuClick = ({ key }) => {
     const target = leafMenuItems.find(item => item.key === key);
     if (target) {
+      if (compactMonitor) setMobileMonitorCollapsed(true);
       navigate(target.path);
     }
   };
@@ -156,7 +163,7 @@ function AppLayout() {
     return (
       <Layout style={{ minHeight: '100vh' }}>
         <Content style={{ margin: '16px', padding: 16, background: '#fff', borderRadius: '8px' }}>
-          {appRoutes}
+          <AppRoutes />
         </Content>
       </Layout>
     );
@@ -164,7 +171,15 @@ function AppLayout() {
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
-      <Sider collapsible collapsed={collapsed} onCollapse={setCollapsed} theme="dark">
+      <Sider
+        id="system-navigation"
+        trigger={mobileOcr ? null : undefined}
+        collapsible
+        collapsed={collapsed}
+        collapsedWidth={compactMonitor ? 0 : 80}
+        onCollapse={compactMonitor ? setMobileMonitorCollapsed : setMenuCollapsed}
+        theme="dark"
+      >
         <div style={{ padding: '16px', color: 'white', textAlign: 'center', fontSize: '18px', fontWeight: 'bold' }}>
           {collapsed ? '检测' : '纺织品检测系统'}
         </div>
@@ -177,17 +192,27 @@ function AppLayout() {
         />
       </Sider>
       <Layout>
-        {!isExecution && (
+        {!isExecution && !isOcrWorkspace && (
           <Header style={{ background: '#fff', display: 'flex', alignItems: 'center', padding: '0 24px', boxShadow: '0 2px 8px rgba(0,0,0,0.1)' }}>
             <h2 style={{ margin: 0 }}>{currentTitle}</h2>
           </Header>
         )}
-        <Content style={isAreaWorkspace
+        <Content style={isOcrWorkspace
+          ? { margin: 0, minWidth: 0, padding: compactMonitor ? '18px 12px' : '24px', background: '#f3f6f8' }
+          : isAreaWorkspace
           ? { margin: 0, padding: 0, background: '#f4f5f7', minWidth: 0, overflow: 'hidden' }
           : isExecution
             ? { margin: 0, padding: 0, background: '#f4f7fb', minWidth: 0, overflow: isExecutionWorkspace ? 'hidden' : 'auto' }
-            : { margin: '24px 16px', padding: 24, background: '#fff', borderRadius: '8px', minWidth: 0 }}>
-          {appRoutes}
+            : { margin: compactMonitor ? 8 : '24px 16px', padding: compactMonitor ? 8 : 24, background: '#fff', borderRadius: '8px', minWidth: 0 }}>
+          <AppRoutes ocrNavigation={mobileOcr ? (
+            <Button
+              aria-label={collapsed ? '打开系统导航' : '收起系统导航'}
+              aria-expanded={!collapsed}
+              aria-controls="system-navigation"
+              icon={<MenuOutlined />}
+              onClick={() => setMobileMonitorCollapsed(value => !value)}
+            />
+          ) : undefined} />
         </Content>
       </Layout>
     </Layout>

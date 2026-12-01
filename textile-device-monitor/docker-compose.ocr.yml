@@ -1,60 +1,63 @@
 services:
+  backend:
+    environment:
+      OCR_ENABLED: ${OCR_ENABLED:-true}
+      OCR_UPLOAD_DIR: ${OCR_UPLOAD_DIR:-/data/ocr/uploads}
+      OCR_OUTPUT_DIR: ${OCR_OUTPUT_DIR:-/data/ocr/results}
+    volumes:
+      - ocr_data:/data/ocr
+
+  ocr-models:
+    build: ../ocr-runtime
+    restart: "no"
+    environment:
+      HF_ENDPOINT: ${OCR_HF_ENDPOINT:-https://huggingface.co}
+    volumes:
+      - ocr_models:/models
+    networks:
+      - textile-net
+
+  ocr-inference:
+    # Official b12888 CUDA 12 build. Load one F16 vision request at a time.
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda12@sha256:4e6f259ed676341a95570fec504ca9d7402ae3fd265c3470afe7f7261112d0bb
+    restart: unless-stopped
+    gpus: all
+    command:
+      - --models-preset
+      - /opt/ocr/models.ini
+      - --models-max
+      - "1"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    volumes:
+      - ocr_models:/models:ro
+      - ../ocr-runtime/models.ini:/opt/ocr/models.ini:ro
+    depends_on:
+      ocr-models:
+        condition: service_completed_successfully
+    networks:
+      - textile-net
+
   ocr-adapter:
-    build:
-      context: ../ocr-service
+    build: ../ocr-service
     container_name: textile-ocr-adapter
     restart: unless-stopped
     environment:
-      GLM_OCR_UPSTREAM_URL: http://glm-ocr-runtime:5002/glmocr/parse
-      OCR_ADAPTER_TIMEOUT_SECONDS: 600
-      OCR_ADAPTER_MAX_UPLOAD_MB: 30
+      OCR_LAYOUT_MODEL_DIR: /models/PP-DocLayoutV3
+      OCR_MODEL_PREPARATION_STATUS: /models/preparation.json
+      OCR_VLM_URL: http://ocr-inference:8080/v1
+      OCR_ROUTER_MODE: "true"
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True"
     depends_on:
-      - glm-ocr-runtime
-    networks:
-      - textile-net
-
-  vllm:
-    build:
-      context: ../ocr-vllm
-    container_name: textile-vllm
-    restart: unless-stopped
-    gpus: all
-    environment:
-      HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:-}
-    command:
-      - zai-org/GLM-OCR
-      - --allowed-local-media-path
-      - /
-      - --port
-      - "8080"
-      - --served-model-name
-      - glm-ocr
-      - --gpu-memory-utilization
-      - "0.50"
-      - --max-num-seqs
-      - "1"
-      - --max-model-len
-      - "8192"
+      ocr-models:
+        condition: service_started
     volumes:
-      - hf_cache:/root/.cache/huggingface
-    networks:
-      - textile-net
-
-  glm-ocr-runtime:
-    build:
-      context: ../ocr-runtime
-    container_name: textile-glm-ocr-runtime
-    restart: unless-stopped
-    environment:
-      CUDA_VISIBLE_DEVICES: ""
-    depends_on:
-      - vllm
+      - ocr_models:/models:ro
     networks:
       - textile-net
 
 volumes:
-  hf_cache:
-
-networks:
-  textile-net:
-    driver: bridge
+  ocr_models:
+  ocr_data:

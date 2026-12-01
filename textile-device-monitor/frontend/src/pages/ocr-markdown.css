@@ -1,0 +1,17 @@
+.ocr-markdown img {
+  max-width: 100%;
+  height: auto;
+}
+
+.ocr-markdown table {
+  border-collapse: collapse;
+  margin: 0.75em 0;
+}
+
+.ocr-markdown th,
+.ocr-markdown td {
+  padding: 4px 8px;
+  border: 1px solid #d9d9d9;
+  white-space: pre-line;
+  vertical-align: top;
+}

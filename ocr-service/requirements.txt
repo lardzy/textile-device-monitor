@@ -1,6 +1,11 @@
-fastapi==0.104.1
-uvicorn[standard]==0.24.0
-python-multipart==0.0.6
-requests==2.31.0
-pypdfium2==4.30.1
-Pillow==10.4.0
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+requests==2.34.2
+pypdfium2==5.15.2
+Pillow==13.0.0
+numpy==2.3.5
+paddlepaddle==3.3.1
+paddleocr[doc-parser]==3.7.0
+paddlex==3.7.2
+openai==3.61.0

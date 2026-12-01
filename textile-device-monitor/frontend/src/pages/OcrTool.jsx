@@ -1,652 +1,377 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Alert,
-  Button,
-  Card,
-  Form,
-  Input,
-  Space,
-  Table,
-  Tabs,
-  Tag,
-  Typography,
-  Upload,
-  message,
-} from 'antd';
-import {
-  ClearOutlined,
-  CopyOutlined,
-  DownloadOutlined,
-  FileWordOutlined,
-  InboxOutlined,
-  ReloadOutlined,
-  UploadOutlined,
-} from '@ant-design/icons';
-import { saveAs } from 'file-saver';
-import dayjs from 'dayjs';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import 'katex/dist/katex.min.css';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Alert, Button, Drawer, Empty, Popconfirm, Space, message } from 'antd';
+import { DeleteOutlined, HistoryOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { ocrApi } from '../api/ocr';
+import Prepare from './ocr/Prepare';
+import Review from './ocr/Review';
+import { friendlyError, readPref, savePref, statuses } from './ocr/workbench';
+import './ocr/workbench.css';
 
-const { Dragger } = Upload;
-const { Text } = Typography;
-
-const POLLING_INTERVAL_MS = 2000;
-const POLLING_TIMEOUT_MS = 10 * 60 * 1000;
-const MAX_UPLOAD_MB = 30;
-const MAX_BATCH_FILES = 10;
-const ALLOWED_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'webp'];
-
-const ERROR_CODE_MESSAGES = {
-  ocr_disabled: 'OCR服务未启用',
-  invalid_file_type: '文件类型不支持，仅支持 PDF/PNG/JPG/JPEG/WEBP',
-  invalid_pdf: 'PDF文件无效或已损坏，请检查后重试',
-  invalid_page_range: '页面范围格式无效，请使用例如 1-3,5',
-  page_range_out_of_bounds: '页面范围超出PDF总页数，请重新填写',
-  pdf_page_limit_exceeded: '单次识别页数过多，请缩小页面范围后重试',
-  pdf_processing_failed: 'PDF预处理失败，请稍后重试',
-  file_too_large: `文件过大，请控制在 ${MAX_UPLOAD_MB}MB 以内`,
-  too_many_files: `一次最多上传 ${MAX_BATCH_FILES} 个文件`,
-  empty_file_list: '请先选择文件',
-  ocr_timeout: 'OCR识别超时，请稍后重试',
-  ocr_service_unreachable: 'OCR服务不可达，请检查 OCR 服务状态',
-  ocr_inference_failed: 'OCR识别失败，请重试',
-  oom: 'GPU显存不足，请减少页数或分批识别',
-  job_not_completed: '任务尚未完成',
-  job_not_found: '任务不存在或已被清理',
-  result_not_found: '结果文件不存在或已被清理',
+const notices = {
+  disabled: 'OCR 服务未启用',
+  loading: 'OCR 模型正在加载，准备好后即可提交。',
+  unavailable: '无法连接 OCR 服务，正在重新检测。',
+  error: 'OCR 模型初始化失败，请检查服务日志。',
 };
-
-const STATUS_MAP = {
-  queued: { color: 'default', text: '排队中' },
-  running: { color: 'processing', text: '处理中' },
-  succeeded: { color: 'success', text: '成功' },
-  failed: { color: 'error', text: '失败' },
+const states = {
+  ready: '模型就绪',
+  checking: '正在检测服务',
+  disabled: '服务已关闭',
+  loading: '模型加载中',
+  unavailable: '服务离线',
+  error: '模型异常',
 };
-
-const getErrorMessage = (codeOrMessage) => {
-  if (!codeOrMessage) return '请求失败';
-  return ERROR_CODE_MESSAGES[codeOrMessage] || codeOrMessage;
+const formatDate = (value) => {
+  const d = new Date(value);
+  return Number.isNaN(d.getTime())
+    ? ''
+    : d.toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
 };
-
-const pickJobError = (job) => {
-  if (!job) return '';
-  if (job.error_message && job.error_message !== job.error_code) {
-    return job.error_message;
-  }
-  return job.error_code || job.error_message || '';
-};
-
-const formatDuration = (job) => {
-  if (!job?.started_at || !job?.finished_at) return '-';
-  const start = dayjs(job.started_at);
-  const end = dayjs(job.finished_at);
-  if (!start.isValid() || !end.isValid()) return '-';
-  const ms = Math.max(0, end.diff(start));
-  return `${(ms / 1000).toFixed(1)} 秒`;
-};
-
-const isBBox = (value) => (
-  Array.isArray(value)
-  && value.length >= 4
-  && value.slice(0, 4).every((item) => Number.isFinite(Number(item)))
-);
-
-const collectDetectionRows = (jsonData, ctx, rows) => {
-  if (Array.isArray(jsonData)) {
-    jsonData.forEach((item) => collectDetectionRows(item, ctx, rows));
-    return;
-  }
-  if (!jsonData || typeof jsonData !== 'object') {
-    return;
-  }
-
-  const pages = jsonData.pages;
-  if (Array.isArray(pages)) {
-    pages.forEach((pageObj, pageIndex) => {
-      const pageNumber = Number(pageObj?.page_number) || pageIndex + 1;
-      collectDetectionRows(pageObj?.data, { ...ctx, pageNumber }, rows);
-    });
-  }
-
-  if (isBBox(jsonData.bbox_2d)) {
-    const bbox = jsonData.bbox_2d.slice(0, 4).map((item) => Number(item));
-    rows.push({
-      key: `${ctx.jobId}-${ctx.fileIndex}-${rows.length}`,
-      fileIndex: ctx.fileIndex,
-      filename: ctx.filename,
-      pageNumber: ctx.pageNumber || 1,
-      label: jsonData.label || jsonData.native_label || '-',
-      content: typeof jsonData.content === 'string' ? jsonData.content : '-',
-      bboxText: `[${bbox.map((item) => Math.round(item)).join(', ')}]`,
-    });
-  }
-
-  Object.values(jsonData).forEach((value) => {
-    if (value !== pages) {
-      collectDetectionRows(value, ctx, rows);
-    }
-  });
-};
-
-function OcrTool() {
-  const [fileList, setFileList] = useState([]);
-  const [pageRange, setPageRange] = useState('');
+export default function OcrTool({ navigationToggle }) {
+  const [service, setService] = useState({ status: 'checking', capabilities: {} });
+  const [stage, setStage] = useState('prepare');
+  const [open, setOpen] = useState(false);
+  const [batch, setBatch] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [historyError, setHistoryError] = useState('');
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [exportingDocx, setExportingDocx] = useState(false);
-  const [polling, setPolling] = useState(false);
-  const [jobs, setJobs] = useState([]);
-  const [resultsByJobId, setResultsByJobId] = useState({});
-
-  const pollStartedAtRef = useRef(0);
-  const pollingBusyRef = useRef(false);
-  const failedNoticeRef = useRef(new Set());
-  const jobsRef = useRef([]);
-  const resultsRef = useRef({});
-  const [messageApi, contextHolder] = message.useMessage();
-
+  const [startKey, setStartKey] = useState(0);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [resumeError, setResumeError] = useState('');
+  const request = useRef(0);
+  const batchReq = useRef(0);
+  const [messages, holder] = message.useMessage();
+  const report = (v) => messages.error(v);
   useEffect(() => {
-    jobsRef.current = jobs;
-  }, [jobs]);
-
-  useEffect(() => {
-    resultsRef.current = resultsByJobId;
-  }, [resultsByJobId]);
-
-  const orderedJobs = useMemo(
-    () => [...jobs].sort((a, b) => (a.upload_index || 0) - (b.upload_index || 0)),
-    [jobs],
-  );
-
-  const summary = useMemo(() => {
-    const total = orderedJobs.length;
-    const succeeded = orderedJobs.filter((job) => job.status === 'succeeded').length;
-    const failed = orderedJobs.filter((job) => job.status === 'failed').length;
-    const running = orderedJobs.filter((job) => ['queued', 'running'].includes(job.status)).length;
-    return { total, succeeded, failed, running };
-  }, [orderedJobs]);
-
-  const mergedResult = useMemo(() => {
-    const markdownParts = [];
-    const files = [];
-
-    orderedJobs.forEach((job) => {
-      const sectionTitle = `## ${job.upload_index || '-'} - ${job.original_filename || job.job_id}`;
-      const result = resultsByJobId[job.job_id];
-      const errorText = getErrorMessage(pickJobError(job));
-
-      if (job.status === 'succeeded' && result) {
-        markdownParts.push(sectionTitle);
-        markdownParts.push('');
-        markdownParts.push(result.markdown_text || '(空)');
-      } else if (job.status === 'failed') {
-        markdownParts.push(sectionTitle);
-        markdownParts.push('');
-        markdownParts.push(`> 识别失败：${errorText}`);
-      } else {
-        markdownParts.push(sectionTitle);
-        markdownParts.push('');
-        markdownParts.push('> 处理中...');
+    let active = true;
+    let timer;
+    async function probe() {
+      let value;
+      try {
+        value = await ocrApi.getStatus();
+      } catch {
+        value = { status: 'unavailable', capabilities: {} };
       }
-
-      files.push({
-        upload_index: job.upload_index,
-        job_id: job.job_id,
-        filename: job.original_filename,
-        status: job.status,
-        error: job.status === 'failed' ? errorText : null,
-        json_data: result?.json_data ?? null,
-      });
-    });
-
-    const mergedJson = {
-      generated_at: dayjs().toISOString(),
-      total_files: files.length,
-      files,
-    };
-
-    const detectionRows = [];
-    files.forEach((item, index) => {
-      if (item.status === 'succeeded' && item.json_data != null) {
-        collectDetectionRows(item.json_data, {
-          fileIndex: item.upload_index || index + 1,
-          filename: item.filename || '-',
-          pageNumber: 1,
-          jobId: item.job_id,
-        }, detectionRows);
-      }
-    });
-
-    return {
-      markdown: markdownParts.join('\n\n').trim(),
-      json: mergedJson,
-      detectionRows,
-    };
-  }, [orderedJobs, resultsByJobId]);
-
-  const refreshPendingJobs = async () => {
-    if (pollingBusyRef.current) return;
-
-    const snapshotJobs = jobsRef.current;
-    const pendingJobs = snapshotJobs.filter((job) => ['queued', 'running'].includes(job.status));
-    if (!pendingJobs.length) {
-      setPolling(false);
-      return;
+      if (!active) return;
+      setService(value);
+      timer = setTimeout(probe, value.status === 'ready' ? 30000 : 5000);
     }
-
-    if (Date.now() - pollStartedAtRef.current > POLLING_TIMEOUT_MS) {
-      setPolling(false);
-      messageApi.error(getErrorMessage('ocr_timeout'));
-      return;
-    }
-
-    pollingBusyRef.current = true;
-    try {
-      const updatedMap = new Map();
-      for (const pendingJob of pendingJobs) {
-        try {
-          const latestJob = await ocrApi.getJob(pendingJob.job_id);
-          updatedMap.set(pendingJob.job_id, latestJob);
-        } catch (error) {
-          updatedMap.set(pendingJob.job_id, {
-            ...pendingJob,
-            status: 'failed',
-            error_code: error.message,
-            error_message: error.message,
-          });
-        }
-      }
-
-      const mergedJobs = snapshotJobs.map((job) => {
-        const updated = updatedMap.get(job.job_id);
-        if (!updated) return job;
-        return { ...job, ...updated };
-      });
-      setJobs(mergedJobs);
-
-      for (const job of mergedJobs) {
-        if (job.status === 'failed' && !failedNoticeRef.current.has(job.job_id)) {
-          failedNoticeRef.current.add(job.job_id);
-          messageApi.error(`[${job.original_filename || job.job_id}] ${getErrorMessage(pickJobError(job))}`);
-        }
-        if (job.status === 'succeeded' && !resultsRef.current[job.job_id]) {
-          try {
-            const result = await ocrApi.getJobResult(job.job_id);
-            setResultsByJobId((prev) => ({ ...prev, [job.job_id]: result }));
-          } catch (error) {
-            if (!failedNoticeRef.current.has(`${job.job_id}:result`)) {
-              failedNoticeRef.current.add(`${job.job_id}:result`);
-              messageApi.error(`[${job.original_filename || job.job_id}] ${getErrorMessage(error.message)}`);
-            }
-          }
-        }
-      }
-
-      const stillPending = mergedJobs.some((job) => ['queued', 'running'].includes(job.status));
-      setPolling(stillPending);
-    } finally {
-      pollingBusyRef.current = false;
-    }
-  };
-
-  useEffect(() => {
-    if (!polling) return undefined;
-    refreshPendingJobs();
-    const timer = window.setInterval(() => {
-      refreshPendingJobs();
-    }, POLLING_INTERVAL_MS);
+    probe();
     return () => {
-      window.clearInterval(timer);
+      active = false;
+      clearTimeout(timer);
     };
-  }, [polling]);
-
-  const validateFile = (file) => {
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
-    if (!ALLOWED_EXTENSIONS.includes(ext)) {
-      messageApi.error(getErrorMessage('invalid_file_type'));
-      return Upload.LIST_IGNORE;
-    }
-    const maxBytes = MAX_UPLOAD_MB * 1024 * 1024;
-    if (file.size > maxBytes) {
-      messageApi.error(getErrorMessage('file_too_large'));
-      return Upload.LIST_IGNORE;
-    }
-    return false;
-  };
-
-  const handleFileChange = ({ fileList: nextFileList }) => {
-    let next = nextFileList;
-    if (next.length > MAX_BATCH_FILES) {
-      messageApi.warning(getErrorMessage('too_many_files'));
-      next = next.slice(0, MAX_BATCH_FILES);
-    }
-    setFileList(next);
-  };
-
-  const handleClearUploads = () => {
-    setFileList([]);
-  };
-
-  const handleSubmit = async () => {
-    if (!fileList.length) {
-      messageApi.error('请先选择文件');
-      return;
-    }
-    if (fileList.length > MAX_BATCH_FILES) {
-      messageApi.error(getErrorMessage('too_many_files'));
-      return;
-    }
-
-    const formData = new FormData();
-    fileList.forEach((item) => {
-      const rawFile = item.originFileObj || item;
-      formData.append('files', rawFile);
-    });
-    if (pageRange.trim()) formData.append('page_range', pageRange.trim());
-    if (note.trim()) formData.append('note', note.trim());
-
-    setSubmitting(true);
+  }, []);
+  const loadHistory = useCallback(async () => {
+    const token = ++request.current;
     try {
-      const data = await ocrApi.createBatchJobs(formData);
-      const nowIso = dayjs().toISOString();
-      const createdJobs = (data.jobs || []).map((job, index) => ({
-        job_id: job.job_id,
-        status: job.status || 'queued',
-        original_filename: job.original_filename || fileList[index]?.name || '-',
-        upload_index: job.upload_index || index + 1,
-        created_at: nowIso,
-        started_at: null,
-        finished_at: null,
-        error_code: null,
-        error_message: null,
-        queue_position: null,
-      }));
-
-      setJobs(createdJobs);
-      setResultsByJobId({});
-      failedNoticeRef.current.clear();
-
-      const hasPending = createdJobs.some((job) => ['queued', 'running'].includes(job.status));
-      setPolling(hasPending);
-      pollStartedAtRef.current = Date.now();
-      messageApi.success(`OCR任务已提交（共 ${createdJobs.length} 个文件）`);
-    } catch (error) {
-      messageApi.error(getErrorMessage(error.message));
+      const data = await ocrApi.listBatches();
+      if (token === request.current) {
+        setHistory(data.items || []);
+        setHistoryError('');
+      }
+    } catch (err) {
+      if (token === request.current) setHistoryError(friendlyError(err));
     } finally {
-      setSubmitting(false);
+      if (token === request.current) setHistoryLoaded(true);
     }
-  };
-
-  const handleCopyMarkdown = async () => {
-    if (!mergedResult.markdown) return;
+  }, []);
+  async function showBatch(id) {
+    const token = ++batchReq.current;
     try {
-      await navigator.clipboard.writeText(mergedResult.markdown);
-      messageApi.success('Markdown 已复制');
-    } catch (error) {
-      messageApi.error('复制失败，请手动复制');
+      const b = await ocrApi.getBatch(id);
+      if (token !== batchReq.current) return;
+      setBatch(b);
+      setStage('review');
+      savePref('last', id);
+      setOpen(false);
+      setResumeError('');
+    } catch (err) {
+      if (token !== batchReq.current) return;
+      if (err.status === 404) {
+        savePref('last', null);
+        savePref(`batch:${id}`, null);
+      }
+      setResumeError(friendlyError(err));
     }
-  };
-
-  const handleDownloadMerged = (kind) => {
-    if (!orderedJobs.length) return;
-    const firstName = orderedJobs[0]?.original_filename || 'ocr-result';
-    const baseName = firstName.replace(/\.[^.]+$/, '');
-    if (kind === 'md') {
-      const blob = new Blob([mergedResult.markdown || ''], { type: 'text/markdown;charset=utf-8' });
-      saveAs(blob, `${baseName}-batch.md`);
-      return;
+  }
+  useEffect(() => {
+    const id = readPref('last');
+    if (id) showBatch(id);
+    return () => {
+      batchReq.current += 1;
+      request.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    if (stage === 'prepare' || open) loadHistory();
+  }, [open, stage, loadHistory]);
+  const pendingHistory = history.some((b) =>
+    b.jobs?.some((j) => ['queued', 'running'].includes(j.status)),
+  );
+  useEffect(() => {
+    if (!pendingHistory || (stage !== 'prepare' && !open)) return undefined;
+    const timer = setInterval(loadHistory, 5000);
+    return () => clearInterval(timer);
+  }, [pendingHistory, stage, open, loadHistory]);
+  const batchId = batch?.batch_id;
+  const pending = batch?.jobs?.some((j) => ['queued', 'running'].includes(j.status));
+  useEffect(() => {
+    let active = true;
+    let timer;
+    if (!batchId) return undefined;
+    async function poll() {
+      try {
+        const b = await ocrApi.getBatch(batchId);
+        if (!active) return;
+        setBatch(b);
+        if (!b.jobs.some((j) => ['running', 'queued'].includes(j.status))) return;
+      } catch (err) {
+        if (!active) return;
+        if (err.status === 404) {
+          setBatch(null);
+          setStage('prepare');
+          savePref('last', null);
+          setResumeError('这份任务已删除或过期');
+          return;
+        }
+      }
+      timer = setTimeout(poll, 2400);
     }
-    const blob = new Blob([JSON.stringify(mergedResult.json, null, 2)], { type: 'application/json;charset=utf-8' });
-    saveAs(blob, `${baseName}-batch.json`);
-  };
-
-  const handleExportDocx = async () => {
-    const jobIds = orderedJobs
-      .filter((job) => job.status === 'succeeded')
-      .sort((a, b) => (a.upload_index || 0) - (b.upload_index || 0))
-      .map((job) => job.job_id);
-
-    if (!jobIds.length) {
-      messageApi.error('暂无可导出的成功任务');
-      return;
-    }
-
-    setExportingDocx(true);
+    if (pending || refreshKey) poll();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [batchId, pending, refreshKey]);
+  async function submit(files) {
+    if (busy || !files.length) return;
+    setBusy(true);
     try {
-      const blob = await ocrApi.exportBatchDocx(jobIds);
-      const name = `ocr-batch-${dayjs().format('YYYYMMDD-HHmmss')}.docx`;
-      saveAs(blob, name);
-      messageApi.success('Word 导出成功');
-    } catch (error) {
-      messageApi.error(getErrorMessage(error.message));
+      const form = new FormData();
+      files.forEach((f) => form.append('files', f.file));
+      form.append(
+        'file_options',
+        JSON.stringify(files.map((f) => ({ page_range: f.range || null, options: f.options }))),
+      );
+      if (note.trim()) form.append('note', note.trim());
+      const b = await ocrApi.createBatchJobs(form);
+      batchReq.current += 1;
+      setBatch(b);
+      setStage('review');
+      savePref('last', b.batch_id);
+      setResumeError('');
+      setStartKey((v) => v + 1);
+      setNote('');
+    } catch (err) {
+      report(friendlyError(err));
     } finally {
-      setExportingDocx(false);
+      setBusy(false);
     }
-  };
-
-  const statusColumns = [
-    {
-      title: '顺序',
-      dataIndex: 'upload_index',
-      key: 'upload_index',
-      width: 72,
-    },
-    {
-      title: '文件名',
-      dataIndex: 'original_filename',
-      key: 'original_filename',
-      ellipsis: true,
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      key: 'status',
-      width: 110,
-      render: (status) => {
-        const cfg = STATUS_MAP[status] || STATUS_MAP.queued;
-        return <Tag color={cfg.color}>{cfg.text}</Tag>;
-      },
-    },
-    {
-      title: '排队位置',
-      dataIndex: 'queue_position',
-      key: 'queue_position',
-      width: 94,
-      render: (value) => (value == null ? '-' : value),
-    },
-    {
-      title: '耗时',
-      key: 'duration',
-      width: 110,
-      render: (_, record) => formatDuration(record),
-    },
-    {
-      title: '失败原因',
-      key: 'error',
-      render: (_, record) => (record.status === 'failed' ? getErrorMessage(pickJobError(record)) : '-'),
-    },
-  ];
-
-  const detectionColumns = [
-    { title: '文件序号', dataIndex: 'fileIndex', key: 'fileIndex', width: 90 },
-    { title: '文件名', dataIndex: 'filename', key: 'filename', width: 200, ellipsis: true },
-    { title: '页码', dataIndex: 'pageNumber', key: 'pageNumber', width: 80 },
-    { title: '标签', dataIndex: 'label', key: 'label', width: 130, ellipsis: true },
-    { title: '坐标框', dataIndex: 'bboxText', key: 'bboxText', width: 180 },
-    { title: '内容预览', dataIndex: 'content', key: 'content', ellipsis: true },
-  ];
-
+  }
+  async function remove(id) {
+    try {
+      await ocrApi.deleteBatch(id);
+      savePref(`batch:${id}`, null);
+      if (readPref('last') === id) savePref('last', null);
+      if (batchId === id) {
+        batchReq.current += 1;
+        setBatch(null);
+        setStage('prepare');
+      }
+      loadHistory();
+    } catch (err) {
+      report(friendlyError(err));
+    }
+  }
+  function newBatch() {
+    batchReq.current += 1;
+    savePref('last', null);
+    setStage('prepare');
+    setResumeError('');
+  }
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {contextHolder}
-
-      <Card title="OCR识别（多文件顺序处理）">
-        <Space direction="vertical" size={16} style={{ width: '100%' }}>
-          <Dragger
-            fileList={fileList}
-            multiple
-            maxCount={MAX_BATCH_FILES}
-            beforeUpload={validateFile}
-            onChange={handleFileChange}
-            onRemove={() => true}
-            accept=".pdf,.png,.jpg,.jpeg,.webp"
-          >
-            <p className="ant-upload-drag-icon">
-              <InboxOutlined />
-            </p>
-            <p className="ant-upload-text">点击或拖拽文件到此区域上传</p>
-            <p className="ant-upload-hint">
-              支持 PDF/PNG/JPG/JPEG/WEBP，单文件最大 {MAX_UPLOAD_MB}MB，最多 {MAX_BATCH_FILES} 个文件，按上传顺序逐个处理
-            </p>
-          </Dragger>
-
-          <Form layout="vertical">
-            <Form.Item label="输出格式">
-              <Input value="Markdown + JSON + Word 导出" disabled />
-            </Form.Item>
-            <Form.Item label="页面范围（可选，对本次所有文件生效）">
-              <Input
-                value={pageRange}
-                onChange={(event) => setPageRange(event.target.value)}
-                placeholder="例如：1-3,5,8-10"
-              />
-            </Form.Item>
-            <Form.Item label="任务备注（可选，对本次所有文件生效）">
-              <Input
-                value={note}
-                onChange={(event) => setNote(event.target.value)}
-                placeholder="例如：合同首页识别"
-              />
-            </Form.Item>
-            <Space>
+    <main className="ocr-workbench">
+      {holder}
+      <header className="ocr-head">
+        <div>
+          {navigationToggle}
+          <h1>文档识别</h1>
+          <span className={`ocr-service-dot ${service.status}`}>
+            {states[service.status] || service.status}
+          </span>
+        </div>
+        <Space wrap>
+          <Button aria-label="最近 7 天" icon={<HistoryOutlined />} onClick={() => setOpen(true)}>
+            最近 7 天
+          </Button>
+          {stage === 'review' ? (
+            <Button icon={<PlusOutlined />} onClick={newBatch}>
+              新建识别
+            </Button>
+          ) : (
+            batch && (
               <Button
-                type="primary"
-                icon={<UploadOutlined />}
-                loading={submitting}
-                onClick={handleSubmit}
+                onClick={() => {
+                  setStage('review');
+                  savePref('last', batchId);
+                }}
               >
-                提交识别
+                继续核对
               </Button>
-              <Button
-                icon={<ClearOutlined />}
-                disabled={!fileList.length || submitting}
-                onClick={handleClearUploads}
-              >
-                清空上传
-              </Button>
-              {jobs.length ? (
-                <Button icon={<ReloadOutlined />} onClick={refreshPendingJobs}>
-                  刷新状态
-                </Button>
-              ) : null}
-            </Space>
-          </Form>
+            )
+          )}
         </Space>
-      </Card>
-
-      <Card title="任务状态">
-        {!orderedJobs.length ? (
-          <Alert type="info" message="尚未提交任务" showIcon />
-        ) : (
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Space wrap>
-              <Tag color="blue">总数 {summary.total}</Tag>
-              <Tag color="success">成功 {summary.succeeded}</Tag>
-              <Tag color="error">失败 {summary.failed}</Tag>
-              <Tag color="processing">处理中 {summary.running}</Tag>
-              {polling ? <Text type="secondary">自动轮询中</Text> : null}
-            </Space>
-            <Table
-              size="small"
-              rowKey="job_id"
-              columns={statusColumns}
-              dataSource={orderedJobs}
-              pagination={false}
+      </header>
+      {notices[service.status] && (
+        <Alert
+          type={service.status === 'error' ? 'warning' : 'info'}
+          showIcon
+          message={notices[service.status]}
+        />
+      )}
+      {resumeError && (
+        <Alert type="warning" message={resumeError} closable onClose={() => setResumeError('')} />
+      )}
+      {stage === 'prepare' ? (
+        <Prepare
+          key={startKey}
+          service={service.status}
+          caps={service.capabilities || {}}
+          onSubmit={submit}
+          busy={busy}
+          note={note}
+          setNote={setNote}
+        />
+      ) : (
+        batch && (
+          <Review
+            key={batchId}
+            batch={batch}
+            caps={service.capabilities || {}}
+            ready={service.status === 'ready'}
+            report={report}
+            refresh={() => setRefreshKey((k) => k + 1)}
+          />
+        )
+      )}
+      {stage === 'prepare' && (
+        <section className="ocr-paper ocr-recent">
+          <div className="ocr-strip">
+            <div>
+              <h3>最近任务</h3>
+              <small>此浏览器最近 7 天的识别记录</small>
+            </div>
+            <Button type="link" onClick={() => setOpen(true)}>
+              查看全部
+            </Button>
+          </div>
+          {historyError ? (
+            <Alert
+              type="warning"
+              message={historyError}
+              action={
+                <Button size="small" onClick={loadHistory}>
+                  重试
+                </Button>
+              }
             />
-          </Space>
-        )}
-      </Card>
-
-      <Card title="识别结果（按上传顺序拼接）">
-        {!orderedJobs.length ? (
-          <Alert type="info" message="提交任务后会在此显示合并结果" showIcon />
-        ) : (
-          <Tabs
-            items={[
-              {
-                key: 'markdown',
-                label: 'Markdown 渲染',
-                children: (
-                  <Space direction="vertical" style={{ width: '100%' }}>
-                    <Space>
-                      <Button icon={<CopyOutlined />} onClick={handleCopyMarkdown}>复制</Button>
-                      <Button icon={<DownloadOutlined />} onClick={() => handleDownloadMerged('md')}>下载 .md</Button>
-                      <Button
-                        type="primary"
-                        icon={<FileWordOutlined />}
-                        loading={exportingDocx}
-                        onClick={handleExportDocx}
-                      >
-                        导出 Word
-                      </Button>
-                    </Space>
-                    <div
-                      style={{
-                        maxHeight: 560,
-                        overflow: 'auto',
-                        border: '1px solid #f0f0f0',
-                        borderRadius: 8,
-                        padding: 16,
-                        background: '#fff',
-                      }}
-                    >
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm, remarkMath]}
-                        rehypePlugins={[rehypeKatex]}
-                      >
-                        {mergedResult.markdown || '(空)'}
-                      </ReactMarkdown>
+          ) : !historyLoaded ? (
+            <p className="ocr-recent-empty" role="status">
+              正在加载最近任务…
+            </p>
+          ) : history.length === 0 ? (
+            <div className="ocr-recent-empty">
+              <HistoryOutlined aria-hidden="true" />
+              <p>暂无识别记录</p>
+            </div>
+          ) : (
+            <div className="ocr-recent-list">
+              {history.slice(0, 5).map((b) => {
+                const list = b.jobs || [];
+                const done = list.filter((j) => j.status === 'succeeded').length;
+                const failed = list.filter((j) => ['failed', 'interrupted'].includes(j.status)).length;
+                const active = list.find((j) => ['queued', 'running'].includes(j.status));
+                const status = active ? statuses[active.status] : failed ? '含失败文件' : '已完成';
+                return (
+                  <div key={b.batch_id} className="ocr-recent-row">
+                    <div className="ocr-recent-name">
+                      <strong>
+                        {list[0]?.original_filename || '识别批次'}
+                        {list.length > 1 ? ` 等 ${list.length} 个文件` : ''}
+                      </strong>
+                      <span>{formatDate(b.created_at)}</span>
                     </div>
-                  </Space>
-                ),
-              },
-              {
-                key: 'json',
-                label: 'JSON 渲染',
-                children: (
-                  <Space direction="vertical" style={{ width: '100%' }}>
-                    <Space>
-                      <Button icon={<DownloadOutlined />} onClick={() => handleDownloadMerged('json')}>下载 .json</Button>
-                    </Space>
-                    <Card size="small" title="结构化检测框视图">
-                      <Table
-                        size="small"
-                        rowKey="key"
-                        columns={detectionColumns}
-                        dataSource={mergedResult.detectionRows}
-                        pagination={{ pageSize: 10, showSizeChanger: false }}
-                        locale={{ emptyText: '无可展示的检测框数据' }}
-                        scroll={{ x: 980 }}
-                      />
-                    </Card>
-                    <Card size="small" title="原始 JSON（合并）">
-                      <pre style={{ maxHeight: 360, overflow: 'auto', margin: 0 }}>
-                        {JSON.stringify(mergedResult.json, null, 2)}
-                      </pre>
-                    </Card>
-                  </Space>
-                ),
-              },
-            ]}
+                    <div className="ocr-recent-progress">
+                      <span>{status}</span>
+                      <small>
+                        {done} / {list.length} 个文件完成{failed ? ` · ${failed} 个失败` : ''}
+                      </small>
+                    </div>
+                    <Button onClick={() => showBatch(b.batch_id)}>
+                      {active ? '查看进度' : '继续核对'}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+      <Drawer
+        title="最近 7 天的识别"
+        width="min(460px, 100vw)"
+        open={open}
+        onClose={() => setOpen(false)}
+        extra={<Button aria-label="刷新历史" icon={<ReloadOutlined />} onClick={loadHistory} />}
+      >
+        {historyError && (
+          <Alert
+            type="error"
+            showIcon
+            message={historyError}
+            action={
+              <Button size="small" onClick={loadHistory}>
+                重试
+              </Button>
+            }
           />
         )}
-      </Card>
-    </Space>
+        {!history.length && !historyError && <Empty description="此浏览器暂无识别记录" />}
+        {history.map((b) => (
+          <div key={b.batch_id} className="ocr-history-row">
+            <button onClick={() => showBatch(b.batch_id)}>
+              <strong>
+                {b.jobs?.[0]?.original_filename || '识别批次'}
+                {b.jobs?.length > 1 ? ` 等 ${b.jobs.length} 个文件` : ''}
+              </strong>
+              <small>
+                {formatDate(b.created_at)} ·{' '}
+                {(b.jobs || [])
+                  .map((j) => statuses[j.status] || j.status)
+                  .filter((v, i, a) => a.indexOf(v) === i)
+                  .join(' / ')}
+              </small>
+            </button>
+            <Popconfirm
+              title="删除这批任务和识别结果？"
+              okText="删除"
+              cancelText="取消"
+              onConfirm={() => remove(b.batch_id)}
+            >
+              <Button size="small" type="text" icon={<DeleteOutlined />} aria-label="删除批次" />
+            </Popconfirm>
+          </div>
+        ))}
+      </Drawer>
+    </main>
   );
 }
-
-export default OcrTool;

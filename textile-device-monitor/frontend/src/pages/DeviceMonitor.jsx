@@ -2019,34 +2019,46 @@ function DeviceMonitor() {
   };
 
   const renderQueueActivity = () => {
-    if (queueLoading && !queueLogs.length) return <Skeleton active paragraph={{ rows: 3 }} />;
-    if (!queueLogs.length) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="今日暂无排队动态" />;
+    const latest = queueLogs[0];
+    if (!latest) {
+      let status = '今日暂无动态';
+      if (queueLoading) status = '正在加载今日动态…';
+      if (queueError) status = '今日动态加载失败';
+      return (
+        <div className="monitor-activity monitor-activity__summary">
+          <span>{status}</span>
+        </div>
+      );
+    }
+
     return (
-      <div className="monitor-activity-grid">
-        {queueLogs.map(log => {
-          const logDisplay = getQueueLogDisplay(log);
-          const isMine = log.changed_by_id && log.changed_by_id === queueUserIdRef.current;
-          return (
-            <div className="monitor-activity-item" key={log.id}>
-              <span className="monitor-activity-item__dot" style={{ background: logDisplay.color || '#98a2b3' }} />
-              <div className="monitor-activity-item__copy">
-                <strong style={logDisplay.color ? { color: logDisplay.color } : undefined} title={logDisplay.text}>
-                  {logDisplay.text}
-                </strong>
-                <div className="monitor-activity-item__meta">
-                  <time title={formatDateTime(log.change_time)}>{formatTime(log.change_time)}</time>
-                  <Tooltip title={log.changed_by_id ? `浏览器标识：${log.changed_by_id}` : undefined}>
-                    <span className="monitor-activity-item__actor">
-                      {log.changed_by || '系统'}
-                      {isMine ? <em>本人</em> : null}
-                    </span>
-                  </Tooltip>
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
+      <details key={selectedDeviceId} className="monitor-activity">
+        <summary className="monitor-activity__summary">
+          <DownOutlined className="monitor-activity__arrow" aria-hidden />
+          <strong>今日动态</strong>
+          <span className="monitor-activity__preview">
+            {formatTime(latest.change_time)} · {latest.changed_by || '系统'} · {getQueueLogDisplay(latest).text}
+          </span>
+          <span className="monitor-activity__count">最近 {queueLogs.length} 条</span>
+        </summary>
+        <ol className="monitor-activity__list" aria-label="今日排队动态，最新在前">
+          {queueLogs.map(log => {
+            const display = getQueueLogDisplay(log);
+            return (
+              <li key={log.id}>
+                <time dateTime={log.change_time} title={formatDateTime(log.change_time)}>{formatTime(log.change_time)}</time>
+                <Tooltip title={log.changed_by_id ? `浏览器标识：${log.changed_by_id}` : undefined}>
+                  <span className="monitor-activity__actor">
+                    {log.changed_by || '系统'}
+                    {log.changed_by_id && log.changed_by_id === queueUserIdRef.current ? <em>本人</em> : null}
+                  </span>
+                </Tooltip>
+                <span className="monitor-activity__action" style={{ borderColor: display.color }}>{display.text}</span>
+              </li>
+            );
+          })}
+        </ol>
+      </details>
     );
   };
 
@@ -2340,6 +2352,7 @@ function DeviceMonitor() {
                       emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前无人排队" />,
                     }}
                   />
+                  {renderQueueActivity()}
                 </Card>
               </div>
 
@@ -2399,15 +2412,6 @@ function DeviceMonitor() {
                 </div>
               </Card>
             </div>
-
-            <Collapse
-              className="monitor-workbench-activity"
-              items={[{
-                key: 'activity',
-                label: `今日动态 (${queueLogs.length})`,
-                children: renderQueueActivity(),
-              }]}
-            />
 
             <Collapse
               className="monitor-device-detail-collapse"

@@ -39,7 +39,7 @@ def _legacy_metadata_tables() -> dict[str, Table]:
     return {
         table.name: table
         for table in Base.metadata.sorted_tables
-        if not table.name.startswith("execution_")
+        if not table.name.startswith("execution_") and table.name not in {"ocr_batches", "ocr_jobs"}
     }
 
 

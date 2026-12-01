@@ -66,6 +66,8 @@ services:
       FORWARDED_ALLOW_IPS: "${FRONTEND_PROXY_IP:-172.30.0.10}"
       AREA_WEIGHTS_DIR: /opt/area_weights
       AREA_INFER_URL: http://area-infer:9001
+      OCR_ENABLED: ${OCR_ENABLED:-false}
+      OCR_SERVICE_URL: ${OCR_SERVICE_URL:-http://ocr-adapter:5002}
       AREA_INFER_TIMEOUT_SEC: 60
       AREA_OUTPUT_DIR: /data/area_outputs
       AREA_EXCEL_TEMPLATE_PATH: /opt/area_templates/-面积法-定量试验原始记录-新系统.xls

@@ -1,0 +1,59 @@
+{
+  "continuation.pdf": {
+    "page1": [
+      "00017",
+      "00018"
+    ],
+    "page2": [
+      "00019",
+      "00020"
+    ],
+    "page3": [
+      "00021",
+      "00022"
+    ]
+  },
+  "elements.png": {
+    "formula": "S = πr²",
+    "chart": {
+      "A": 2,
+      "B": 3,
+      "C": 4
+    },
+    "seal": "样品复核 测试专用",
+    "regions": {
+      "formula": [
+        100,
+        209,
+        575,
+        360
+      ],
+      "chart": [
+        70,
+        402,
+        720,
+        832
+      ],
+      "seal": [
+        590,
+        808,
+        900,
+        1052
+      ]
+    }
+  },
+  "curved-rotated.jpg": {
+    "identifier": "TX-260123",
+    "distortion": "90 degree rotation and synthetic curved baselines"
+  },
+  "spotting-inclined.png": {
+    "source": "inspection.png 原图上的检验编号一行，四周留白后旋转 20°",
+    "text": "检验编号：TX-260123",
+    "rotation_degrees_ccw": 20,
+    "size": [
+      501,
+      290
+    ],
+    "expected_baseline_angle_degrees_in_image_coordinates": -20
+  }
+}

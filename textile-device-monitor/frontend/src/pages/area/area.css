@@ -161,9 +161,26 @@
 }
 
 .area-preview-strip .ant-image,
-.area-preview-strip img {
+.area-folder-image .ant-image {
+  display: block;
   width: 100%;
+  overflow: hidden;
+}
+
+.area-preview-strip .ant-image {
   height: 84px;
+}
+
+.area-folder-image .ant-image {
+  height: 128px;
+}
+
+/* Ant Image defaults the nested img to height: auto. Keep it inside the thumbnail. */
+.area-preview-strip .ant-image .ant-image-img,
+.area-folder-image .ant-image .ant-image-img {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .area-preview-strip img {
@@ -330,12 +347,6 @@
   border: 1px solid #e5e7eb;
   border-radius: 6px;
   background: #fff;
-}
-
-.area-folder-image .ant-image,
-.area-folder-image img {
-  width: 100%;
-  height: 128px;
 }
 
 .area-folder-image img {

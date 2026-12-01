@@ -1,220 +1,305 @@
 from __future__ import annotations
 
-from pathlib import Path
+import json
 import re
+from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
-
+import requests
 from app.config import settings
-from app.services.ocr_jobs import ocr_job_manager
+from app.services.ocr_jobs import check_options, ocr_job_manager
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 router = APIRouter(prefix="/ocr", tags=["ocr"])
-
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
 INVALID_FILENAME_CHARS = re.compile(r"[^\w.\- ]+")
+FILE_UPLOAD = File(..., alias="file")
+BATCH_UPLOADS = File(..., alias="files")
+BROWSER_HEADER = Header(default=None, alias="X-OCR-Browser-ID", max_length=256)
 
 
-class OcrDocxExportRequest(BaseModel):
-    job_ids: list[str]
+class OcrExportRequest(BaseModel):
+    job_ids: list[str] = Field(min_length=1, max_length=100)
+    revisions: dict[str, int] = Field(default_factory=dict)
+    view: str = "current"
 
 
-def _ensure_enabled() -> None:
+class PageEdit(BaseModel):
+    expected_revision: int = Field(ge=0)
+    blocks: list[dict[str, Any]] = Field(max_length=2000)
+
+
+class StructureEdit(BaseModel):
+    expected_revision: int = Field(ge=0)
+    accepted_groups: list[str] = Field(max_length=1000)
+    accepted_headings: list[dict] = Field(max_length=2000)
+
+
+class RegionRequest(BaseModel):
+    expected_revision: int = Field(ge=0)
+    bbox_2d: list[float] = Field(min_length=4, max_length=4)
+    mode: str = "ocr"
+    coordinate_space: str | None = None
+
+
+def _ensure_enabled():
     if not settings.OCR_ENABLED:
-        raise HTTPException(status_code=503, detail="ocr_disabled")
+        raise HTTPException(503, "ocr_disabled")
 
 
-def _normalize_filename(name: str) -> str:
-    cleaned = INVALID_FILENAME_CHARS.sub("_", Path(name).name.strip())
-    return cleaned or "upload"
+@router.get("/status")
+def get_ocr_status():
+    if not settings.OCR_ENABLED:
+        return {"status": "disabled"}
+    try:
+        response = requests.get(
+            settings.OCR_SERVICE_URL.rstrip("/") + "/health", timeout=3
+        )
+        payload = response.json()
+    except (requests.RequestException, ValueError):
+        return {"status": "unavailable"}
+    state = payload.get("status") if isinstance(payload, dict) else None
+    result = {
+        "status": "ready"
+        if response.ok and state == "ready"
+        else state
+        if state in ("loading", "error")
+        else "unavailable"
+    }
+    if isinstance(payload, dict) and isinstance(payload.get("capabilities"), dict):
+        result["capabilities"] = {
+            k: v for k, v in payload["capabilities"].items() if type(v) is bool
+        }
+    return result
 
 
-def _validate_extension(filename: str) -> None:
-    ext = Path(filename).suffix.lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="invalid_file_type")
-
-
-async def _save_upload_file(file: UploadFile) -> tuple[Path, str]:
-    filename = _normalize_filename(file.filename or "upload")
-    _validate_extension(filename)
-
+async def _save_upload_file(file):
+    filename = (
+        INVALID_FILENAME_CHARS.sub("_", Path(file.filename or "upload").name.strip())
+        or "upload"
+    )
+    if Path(filename).suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise HTTPException(400, "invalid_file_type")
+    if len(filename) > 240:
+        filename = Path(filename).stem[:220] + Path(filename).suffix
     upload_dir = Path(settings.OCR_UPLOAD_DIR)
     upload_dir.mkdir(parents=True, exist_ok=True)
-
-    upload_name = f"{uuid4().hex}_{filename}"
-    upload_path = upload_dir / upload_name
-    max_bytes = max(1, settings.OCR_MAX_UPLOAD_MB) * 1024 * 1024
-
-    total_size = 0
+    upload = upload_dir / (uuid4().hex + Path(filename).suffix.lower())
+    limit = max(1, settings.OCR_MAX_UPLOAD_MB) * 1024 * 1024
+    size = 0
     try:
-        with upload_path.open("wb") as handle:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                total_size += len(chunk)
-                if total_size > max_bytes:
-                    raise HTTPException(status_code=413, detail="file_too_large")
-                handle.write(chunk)
-    except HTTPException:
-        upload_path.unlink(missing_ok=True)
+        with upload.open("wb") as output:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise HTTPException(413, "file_too_large")
+                output.write(chunk)
+        return upload, filename
+    except BaseException:
+        upload.unlink(missing_ok=True)
         raise
-    except Exception as exc:
-        upload_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail="ocr_inference_failed") from exc
     finally:
         await file.close()
 
-    return upload_path, filename
+
+def _file_specs(raw, files, page_range):
+    if raw is None:
+        return [(page_range, {}) for _ in files]
+    try:
+        values = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(400, "invalid_file_options") from exc
+    if not isinstance(values, list) or len(values) != len(files):
+        raise HTTPException(400, "invalid_file_options")
+    specs = []
+    for value in values:
+        if not isinstance(value, dict):
+            raise HTTPException(400, "invalid_file_options")
+        selected = value.get("page_range", page_range)
+        if selected is not None and (
+            not isinstance(selected, str) or len(selected) > 2048
+        ):
+            raise HTTPException(400, "invalid_page_range")
+        specs.append((selected, check_options(value.get("options", {}))))
+    return specs
 
 
 @router.post("/jobs")
 async def create_ocr_job(
-    file: UploadFile = File(...),
+    file: UploadFile = FILE_UPLOAD,
     page_range: str | None = Form(None),
     note: str | None = Form(None),
+    options: str | None = Form(None),
+    browser_id: str | None = BROWSER_HEADER,
 ):
     _ensure_enabled()
-    upload_path, filename = await _save_upload_file(file)
-
     try:
-        job = ocr_job_manager.create_job(
-            upload_path=str(upload_path),
-            original_filename=filename,
-            page_range=page_range,
-            note=note,
+        parsed = check_options(json.loads(options) if options else {})
+    except ValueError as exc:
+        raise HTTPException(400, "invalid_ocr_options") from exc
+    path, filename = await _save_upload_file(file)
+    try:
+        return ocr_job_manager.create_job(
+            path, filename, page_range, note, browser_id, parsed
         )
-    except Exception as exc:
-        upload_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail="ocr_inference_failed") from exc
-
-    return {
-        "job_id": job["job_id"],
-        "status": job["status"],
-        "original_filename": job.get("original_filename") or filename,
-    }
+    finally:
+        path.unlink(missing_ok=True)
 
 
 @router.post("/jobs/batch")
 async def create_ocr_jobs_batch(
-    files: list[UploadFile] = File(...),
+    files: list[UploadFile] = BATCH_UPLOADS,
     page_range: str | None = Form(None),
     note: str | None = Form(None),
+    file_options: str | None = Form(None),
+    browser_id: str | None = BROWSER_HEADER,
 ):
     _ensure_enabled()
-
-    if not files:
-        raise HTTPException(status_code=400, detail="empty_file_list")
-
-    max_batch_files = max(1, settings.OCR_MAX_BATCH_FILES)
-    if len(files) > max_batch_files:
-        raise HTTPException(status_code=400, detail="too_many_files")
-
-    saved_uploads: list[tuple[Path, str]] = []
+    if not files or len(files) > max(1, settings.OCR_MAX_BATCH_FILES):
+        raise HTTPException(400, "too_many_files" if files else "empty_file_list")
+    specs = _file_specs(file_options, files, page_range)
+    saved = []
     try:
-        for file in files:
-            upload_path, filename = await _save_upload_file(file)
-            saved_uploads.append((upload_path, filename))
-    except Exception:
-        for upload_path, _ in saved_uploads:
-            upload_path.unlink(missing_ok=True)
-        raise
+        for file, (selected, options) in zip(files, specs):
+            path, name = await _save_upload_file(file)
+            saved.append((path, name, selected, options))
+        return ocr_job_manager.create_batch(saved, browser_id, note)
+    finally:
+        for path, *_ in saved:
+            path.unlink(missing_ok=True)
 
-    created_jobs: list[dict[str, str | int]] = []
-    try:
-        for index, (upload_path, filename) in enumerate(saved_uploads, start=1):
-            job = ocr_job_manager.create_job(
-                upload_path=str(upload_path),
-                original_filename=filename,
-                page_range=page_range,
-                note=note,
-            )
-            created_jobs.append(
-                {
-                    "job_id": job["job_id"],
-                    "status": job["status"],
-                    "original_filename": job.get("original_filename") or filename,
-                    "upload_index": index,
-                }
-            )
-    except Exception as exc:
-        for upload_path, _ in saved_uploads[len(created_jobs) :]:
-            upload_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail="ocr_inference_failed") from exc
 
-    return {
-        "jobs": created_jobs,
-        "total": len(created_jobs),
-    }
+@router.get("/batches")
+def history(browser_id: str | None = BROWSER_HEADER):
+    return {"items": ocr_job_manager.list_batches(browser_id)}
+
+
+@router.get("/batches/{batch_id}")
+def get_batch(batch_id: str, browser_id: str | None = BROWSER_HEADER):
+    return ocr_job_manager.get_batch(batch_id, browser_id)
+
+
+@router.delete("/batches/{batch_id}", status_code=204)
+def delete_batch(batch_id: str, browser_id: str | None = BROWSER_HEADER):
+    ocr_job_manager.delete_batch(batch_id, browser_id)
+    return Response(status_code=204)
 
 
 @router.get("/jobs/{job_id}")
-def get_ocr_job(job_id: str):
+def get_ocr_job(job_id: str, browser_id: str | None = BROWSER_HEADER):
+    return ocr_job_manager.get_job(job_id, browser_id)
+
+
+@router.post("/jobs/{job_id}/retry")
+def retry_job(job_id: str, browser_id: str | None = BROWSER_HEADER):
     _ensure_enabled()
-    job = ocr_job_manager.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job_not_found")
-    return job
+    return ocr_job_manager.retry(job_id, browser_id)
 
 
 @router.get("/jobs/{job_id}/result")
-def get_ocr_result(job_id: str):
-    _ensure_enabled()
-    job = ocr_job_manager.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job_not_found")
-    if job["status"] != "succeeded":
-        if job["status"] == "failed":
-            raise HTTPException(
-                status_code=409,
-                detail=job.get("error_code") or "ocr_inference_failed",
-            )
-        raise HTTPException(status_code=409, detail="job_not_completed")
-
-    result = ocr_job_manager.get_result(job_id)
-    if result is None:
-        raise HTTPException(status_code=404, detail="result_not_found")
-
+def get_ocr_result(
+    job_id: str,
+    browser_id: str | None = BROWSER_HEADER,
+    view: str = Query("current", pattern="^(current|original)$"),
+):
+    result = ocr_job_manager.get_result(job_id, browser_id, view == "original")
     result["artifact_urls"] = {
-        "md": f"/api/ocr/jobs/{job_id}/artifacts/md",
-        "json": f"/api/ocr/jobs/{job_id}/artifacts/json",
+        k: f"/api/ocr/jobs/{job_id}/artifacts/{k}"
+        for k in ("md", "json", "xlsx", "docx")
     }
     return result
 
 
-@router.get("/jobs/{job_id}/artifacts/{kind}")
-def download_artifact(job_id: str, kind: str):
-    _ensure_enabled()
-    if kind not in {"md", "json"}:
-        raise HTTPException(status_code=400, detail="invalid_artifact_kind")
-
-    artifact_path = ocr_job_manager.get_artifact_path(job_id, kind)
-    if artifact_path is None:
-        raise HTTPException(status_code=404, detail="result_not_found")
-
-    media_type = "text/markdown; charset=utf-8" if kind == "md" else "application/json"
-    filename = f"{job_id}.{kind}"
-    return FileResponse(path=artifact_path, media_type=media_type, filename=filename)
-
-
-@router.post("/jobs/export/docx")
-def export_docx(payload: OcrDocxExportRequest):
-    _ensure_enabled()
-    try:
-        artifact_path, filename = ocr_job_manager.export_jobs_docx(payload.job_ids)
-    except ValueError as exc:
-        detail = str(exc)
-        if detail in {"empty_job_ids", "job_not_found", "job_not_completed"}:
-            raise HTTPException(status_code=400, detail=detail) from exc
-        raise HTTPException(status_code=500, detail="ocr_inference_failed") from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail="ocr_inference_failed") from exc
-
-    return FileResponse(
-        path=artifact_path,
-        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        filename=filename,
+@router.get("/jobs/{job_id}/pages/{number}/image")
+def page_image(
+    job_id: str,
+    number: int,
+    browser_id: str | None = BROWSER_HEADER,
+    view: str = "original",
+):
+    return Response(
+        ocr_job_manager.page_image(job_id, number, view, browser_id),
+        media_type="image/png",
     )
+
+
+@router.put("/jobs/{job_id}/pages/{number}")
+def save_page(
+    job_id: str, number: int, payload: PageEdit, browser_id: str | None = BROWSER_HEADER
+):
+    return ocr_job_manager.save_page(
+        job_id, number, browser_id, payload.expected_revision, payload.blocks
+    )
+
+
+@router.put("/jobs/{job_id}/structure")
+def save_structure(
+    job_id: str, payload: StructureEdit, browser_id: str | None = BROWSER_HEADER
+):
+    return ocr_job_manager.save_structure(
+        job_id,
+        browser_id,
+        payload.expected_revision,
+        payload.accepted_groups,
+        payload.accepted_headings,
+    )
+
+
+@router.post("/jobs/{job_id}/pages/{number}/recognize-region")
+def recognize_region(
+    job_id: str,
+    number: int,
+    payload: RegionRequest,
+    browser_id: str | None = BROWSER_HEADER,
+):
+    _ensure_enabled()
+    return ocr_job_manager.recognize_region(
+        job_id,
+        number,
+        browser_id,
+        payload.expected_revision,
+        payload.bbox_2d,
+        payload.coordinate_space,
+        payload.mode,
+    )
+
+
+def _export(kind, ids, browser_id, revisions, view):
+    if view not in ("current", "original"):
+        raise HTTPException(400, "invalid_export_view")
+    path, name = ocr_job_manager.export(
+        kind, ids, browser_id, revisions, view == "original"
+    )
+    mime = {
+        "md": "text/markdown; charset=utf-8",
+        "json": "application/json",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+    return FileResponse(
+        path,
+        media_type=mime[kind],
+        filename=name,
+        background=BackgroundTask(Path(path).unlink, missing_ok=True),
+    )
+
+
+@router.get("/jobs/{job_id}/artifacts/{kind}")
+def download_artifact(
+    job_id: str,
+    kind: str,
+    browser_id: str | None = BROWSER_HEADER,
+    view: str = "current",
+):
+    return _export(kind, [job_id], browser_id, None, view)
+
+
+@router.post("/jobs/export/{kind}")
+def export_jobs(
+    kind: str, payload: OcrExportRequest, browser_id: str | None = BROWSER_HEADER
+):
+    return _export(kind, payload.job_ids, browser_id, payload.revisions, payload.view)

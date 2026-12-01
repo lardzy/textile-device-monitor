@@ -20,6 +20,15 @@ const cssRule = (selector) => {
   return areaCss.slice(start, end + 1);
 };
 
+test('folder preview images fill their fixed frames even when Ant Image sets height to auto', () => {
+  assert.match(areaCss, /\.area-preview-strip \.ant-image \{\s*height:\s*84px/);
+  assert.match(areaCss, /\.area-folder-image \.ant-image \{\s*height:\s*128px/);
+  const thumbnails = cssRule(
+    '.area-preview-strip .ant-image .ant-image-img,\n.area-folder-image .ant-image .ant-image-img',
+  );
+  assert.match(thumbnails, /height:\s*100%/);
+});
+
 test('area image rail gives the Spin wrapper a definite constrained height', () => {
   assert.match(
     workspaceSource,

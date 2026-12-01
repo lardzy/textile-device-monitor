@@ -55,6 +55,7 @@ if cors_origins:
             "Last-Event-ID",
             "X-CSRF-Token",
             "X-Device-Token",
+            "X-OCR-Browser-ID",
             "X-Request-ID",
         ],
     )

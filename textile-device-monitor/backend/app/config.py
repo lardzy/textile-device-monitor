@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     OCR_MAX_BATCH_FILES: int = 10
     OCR_JOB_TIMEOUT_SECONDS: int = 600
     OCR_MAX_CONCURRENT_JOBS: int = 1
-    OCR_RETENTION_HOURS: int = 24
+    OCR_RETENTION_HOURS: int = 168
     AREA_ENABLED: bool = True
     AREA_OUTPUT_DIR: str = "/data/area_outputs"
     AREA_MAX_CONCURRENT_JOBS: int = 1

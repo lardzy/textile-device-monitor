@@ -118,7 +118,8 @@ def test_existing_baseline_is_preflighted_stamped_and_upgraded(tmp_path):
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0014_run_groups"
+        assert revision == "0015_ocr_workbench"
+        assert {"ocr_jobs", "ocr_batches"}.issubset(tables)
     finally:
         engine.dispose()
 

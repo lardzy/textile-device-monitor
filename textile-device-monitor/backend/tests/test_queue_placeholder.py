@@ -9,7 +9,7 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 from app.api.devices import report_device_status
-from app.api.queue import change_queue_position, complete_task, leave_queue
+from app.api.queue import change_queue_position, complete_task, get_queue, join_queue, leave_queue
 from app.crud import queue as queue_crud
 from app.database import SessionLocal, engine
 from app.models import Base, Device, DeviceStatus, QueueChangeLog, QueueRecord, TaskStatus
@@ -427,6 +427,37 @@ class QueuePlaceholderTests(unittest.TestCase):
             1,
         )
 
+    def test_join_logs_only_the_accepted_copies_and_their_positions(self):
+        device = self._create_device()
+        created = asyncio.run(join_queue(
+            QueueCreate(device_id=device.id, inspector_name="张三", created_by_id="browser-1", copies=5),
+            db=self.db,
+        ))
+        snapshot = get_queue(device.id, db=self.db)
+        self.assertEqual(len(created), 3)  # Standard devices allow three entries per browser.
+        self.assertEqual([log.queue_id for log in snapshot.logs], [row["id"] for row in reversed(created)])
+        self.assertEqual([log.new_position for log in snapshot.logs], [3, 2, 1])
+        for log in snapshot.logs:
+            self.assertEqual((log.change_type, log.changed_by, log.changed_by_id), ("join", "张三", "browser-1"))
+            self.assertIsNone(log.old_position)
+
+    def test_activity_uses_local_midnight_with_utc_database_timestamps(self):
+        device = self._create_device()
+        entries = queue_crud.join_queue(
+            self.db, QueueCreate(device_id=device.id, inspector_name="张三", created_by_id="browser-1", copies=2)
+        )
+        boundary = datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc)
+        entries[0].change_logs[0].change_time = boundary - timedelta(seconds=1)
+        entries[1].change_logs[0].change_time = boundary
+        self.db.commit()
+        shanghai = timezone(timedelta(hours=8))
+        with patch("app.crud.queue.get_stats_timezone", return_value=shanghai), patch(
+            "app.crud.queue.datetime", wraps=datetime
+        ) as clock:
+            clock.now.return_value = (boundary + timedelta(minutes=1)).astimezone(shanghai)
+            snapshot = get_queue(device.id, db=self.db)
+        self.assertEqual([log.queue_id for log in snapshot.logs], [entries[1].id])
+
     def test_queue_crud_does_not_commit_caller_transaction(self):
         device = self._create_device()
         records = queue_crud.join_queue(
@@ -443,6 +474,7 @@ class QueuePlaceholderTests(unittest.TestCase):
         self.db.rollback()
 
         self.assertIsNone(queue_crud.get_queue_record(self.db, queue_id))
+        self.assertEqual(self.db.query(QueueChangeLog).filter_by(queue_id=queue_id).count(), 0)
 
     def test_waiting_position_unique_index_rejects_duplicate_position(self):
         from sqlalchemy.exc import IntegrityError

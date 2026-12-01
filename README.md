@@ -33,7 +33,7 @@
    `textile-device-monitor/backend` 是整个系统的核心中台，负责设备管理、排队、历史、统计、结果转发、OCR 任务、面积识别任务和定时清理。
 
 3. 智能能力层  
-   `ocr-service`、`ocr-runtime`、`ocr-vllm` 和 `textile-device-monitor/area-infer` 提供 OCR 与面积识别能力，由主后端统一编排。
+   `ocr-service`、`ocr-runtime` 和 `textile-device-monitor/area-infer` 提供 OCR 与面积识别能力，由主后端统一编排。
 
 ### 2. 目录职责
 
@@ -45,9 +45,8 @@
 | `textile-device-monitor/area-infer/` | 面积识别推理服务 | 基于 YOLACT 的本地推理 API |
 | `textile-device-monitor/runtime/` | 运行时资源目录 | 模型权重、Excel 模板、面积识别输出 |
 | `textile-device-client/` | Windows 设备客户端 | 设备注册、状态上报、目录监测、结果服务、系统托盘 |
-| `ocr-service/` | OCR 适配层 | 对上提供统一 OCR 接口，对下转发到 GLM-OCR |
-| `ocr-runtime/` | GLM-OCR 运行时包装 | 拉起 GLM-OCR 服务并接到 vLLM |
-| `ocr-vllm/` | 模型推理镜像 | 用于运行 GLM-OCR 所需的 vLLM 服务 |
+| `ocr-service/` | OCR 文档服务 | PDF 逐页渲染、CPU 版面分析、调用本地视觉模型、组装结果 |
+| `ocr-runtime/` | OCR 模型准备 | 缓存并校验版面模型和 PaddleOCR-VL-1.6 的 GGUF 权重 |
 
 ### 3. 主系统的真实职责
 
@@ -73,7 +72,7 @@
 - `history`：历史状态分页查询与 Excel 导出。
 - `stats`：实时统计、设备统计、汇总统计。
 - `results`：代理访问设备客户端上的图片和表格结果。
-- `ocr`：OCR 上传、排队、轮询、结果下载、DOCX 导出。
+- `ocr`：OCR 批次、逐页进度、原页及校正图、修订保存与导出。
 - `area`：面积识别配置、任务创建、结果查询、叠加图与 Excel 导出、编辑器保存。
 
 同时，后端还内置了几个持续运行的后台任务：
@@ -92,7 +91,7 @@
 - `历史记录`：按设备、状态、任务、时间筛选并导出。
 - `数据统计`：任务数、在线率、利用率等图表。
 - `设备管理`：维护设备基础信息与客户端地址。
-- `OCR 识别`：上传文件、轮询结果、查看 Markdown/JSON、导出 DOCX。
+- `OCR 识别`：逐份选页、对照原件校订文字与表格、局部重识别、导出 Word 或 Excel。
 - `结果表格 / 结果图片`：直接浏览设备端结果产物。
 
 ![设备监控界面占位图](./docs/readme-assets/device-monitor-dashboard.jpg)
@@ -122,13 +121,10 @@
 
 ### OCR 文档识别
 
-- 支持 PDF、PNG、JPG、JPEG、WEBP。
-- 支持 PDF 页码范围识别。
-- 支持批量上传，默认最多 10 个文件。
-- 输出可同时查看 Markdown、结构化 JSON，并可导出 DOCX。
-- 后端通过适配层把上游 GLM-OCR 结果规范成统一格式。
-
-![OCR 工具占位图](./docs/readme-assets/ocr-tool.jpg)
+- 在 `/tools/ocr` 批量添加 PDF、PNG、JPEG 或 WebP，调整顺序，为每份文件单独选择原页。默认每批最多 10 个文件。
+- 原件与识别结果支持双向定位。可以编辑文字、修改表格单元格、调整阅读顺序，在局部区域重新识别并选择是否采用候选。
+- 按需启用倾斜文字精确定位、照片转正及展平、跨页续表与标题层级。普通识别和精确定位共用本地串行推理资源。
+- 同一浏览器可继续最近 7 天的任务。机器原稿与已保存修订分别可查，可导出 Word、Excel、Markdown 或 JSON。[部署与使用](ocr-service/README.md) · [工作台验收](ocr-service/acceptance/WORKBENCH.md)
 
 ### 纤维面积识别
 
@@ -154,9 +150,9 @@
 
 1. 用户在 Web 端上传 PDF 或图片。
 2. 后端创建 OCR 任务并把文件写到 OCR 上传目录。
-3. OCR Adapter 转发到 GLM-OCR Runtime。
-4. Runtime 再通过 vLLM 调用模型。
-5. 最终结果回写为 Markdown / JSON，并支持合并导出 DOCX。
+3. OCR 服务按源页号逐页渲染，用 PP-DocLayoutV3 检测版面和阅读顺序。
+4. llama.cpp 顺序识别页面区域，返回文字、表格等内容。
+5. 一页完成即可查看。用户按原件校对并保存修订，随后导出当前文件或按上传顺序导出整批。
 
 ### 流程三：面积识别工具链
 
@@ -176,7 +172,7 @@
 
 ### 智能能力
 
-- OCR：GLM-OCR、vLLM、自定义适配服务
+- OCR：PaddleOCR-VL-1.6、PP-DocLayoutV3、llama.cpp
 - 面积识别：YOLACT、本地 FastAPI 推理服务
 
 ### 部署形态
@@ -217,6 +213,8 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build are
 ```
 
 ### 叠加 OCR 能力
+
+GPU 主机首次启动会下载约 1.95 GB 模型到 Docker 卷。离线准备、从旧版迁移和状态检查见 [OCR 部署说明](./ocr-service/README.md)。
 
 ```bash
 cd textile-device-monitor

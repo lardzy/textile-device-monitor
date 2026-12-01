@@ -1,353 +1,212 @@
 from __future__ import annotations
 
-import base64
-import io
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing
 import json
-from pathlib import Path
+import logging
 import os
-from typing import Any
-import mimetypes
-import re
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import JSONResponse, StreamingResponse
 import requests
-import pypdfium2 as pdfium
 
-app = FastAPI(
-    title="OCR Adapter Service",
-    description="Adapter service for GLM-OCR upstream runtime",
-    version="1.0.0",
-)
+from .engine import ParseError, inference_error, load_pipeline, page_images, parse_document, parse_events, vlm_url
+from .review import capabilities, recognize_region, validated_options
 
+
+logger = logging.getLogger(__name__)
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
 
-EXTENSION_CONTENT_TYPES = {
-    ".pdf": "application/pdf",
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-}
 
-
-def _upstream_url() -> str:
-    return os.getenv("GLM_OCR_UPSTREAM_URL", "http://glm-ocr-runtime:5002/glmocr/parse")
-
-
-def _timeout_seconds() -> int:
-    return int(os.getenv("OCR_ADAPTER_TIMEOUT_SECONDS", "600"))
-
-
-def _max_upload_mb() -> int:
-    return max(1, int(os.getenv("OCR_ADAPTER_MAX_UPLOAD_MB", "30")))
-
-
-def _max_pdf_pages() -> int:
-    return max(1, int(os.getenv("OCR_ADAPTER_MAX_PDF_PAGES", "30")))
-
-
-def _error_response(status_code: int, error: str, message: str) -> JSONResponse:
-    return JSONResponse(
-        status_code=status_code,
-        content={"error": error, "error_code": error, "message": message},
-    )
-
-
-def _resolve_content_type(filename: str, incoming_content_type: str | None) -> str:
-    incoming = (incoming_content_type or "").split(";", 1)[0].strip().lower()
-    if incoming and incoming != "application/octet-stream":
-        return incoming
-
-    ext = Path(filename).suffix.lower()
-    mapped = EXTENSION_CONTENT_TYPES.get(ext)
-    if mapped:
-        return mapped
-
-    guessed, _ = mimetypes.guess_type(filename)
-    if guessed:
-        return guessed
-
-    return "application/octet-stream"
-
-
-def _parse_pdf_page_range(page_range: str | None, total_pages: int) -> list[int]:
-    if total_pages <= 0:
-        return []
-    if not page_range or not page_range.strip():
-        return list(range(total_pages))
-
-    result: list[int] = []
-    for part in page_range.split(","):
-        item = part.strip()
-        if not item:
-            continue
-        if "-" in item:
-            match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", item)
-            if not match:
-                raise ValueError("invalid_page_range")
-            start = int(match.group(1))
-            end = int(match.group(2))
-            if start <= 0 or end <= 0 or start > end:
-                raise ValueError("invalid_page_range")
-            for page in range(start, end + 1):
-                if page <= total_pages:
-                    idx = page - 1
-                    if idx not in result:
-                        result.append(idx)
-        else:
-            if not item.isdigit():
-                raise ValueError("invalid_page_range")
-            page = int(item)
-            if page <= 0:
-                raise ValueError("invalid_page_range")
-            if page <= total_pages:
-                idx = page - 1
-                if idx not in result:
-                    result.append(idx)
-
-    if not result:
-        raise ValueError("page_range_out_of_bounds")
-    return sorted(result)
-
-
-def _pdf_to_page_images(
-    content: bytes, page_range: str | None
-) -> list[tuple[int, str]]:
+def model_preparation():
+    status_file = os.getenv("OCR_MODEL_PREPARATION_STATUS")
+    if not status_file:
+        return {"status": "ready"}
     try:
-        document = pdfium.PdfDocument(io.BytesIO(content))
-    except Exception as exc:  # pragma: no cover - defensive
-        raise ValueError("invalid_pdf") from exc
-
-    try:
-        total_pages = len(document)
-        if total_pages <= 0:
-            raise ValueError("invalid_pdf")
-
-        selected_pages = _parse_pdf_page_range(page_range, total_pages)
-        if len(selected_pages) > _max_pdf_pages():
-            raise ValueError("pdf_page_limit_exceeded")
-
-        images: list[tuple[int, str]] = []
-        for page_index in selected_pages:
-            page = document[page_index]
-            bitmap = page.render(scale=2.0)
-            pil_image = bitmap.to_pil()
-            output = io.BytesIO()
-            pil_image.save(output, format="PNG", optimize=True)
-            encoded = base64.b64encode(output.getvalue()).decode("ascii")
-            images.append((page_index + 1, f"data:image/png;base64,{encoded}"))
-            pil_image.close()
-            page.close()
-        if not images:
-            raise ValueError("invalid_pdf")
-        return images
-    finally:
-        document.close()
+        return json.loads(Path(status_file).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"status": "loading", "message": "正在准备本地模型权重"}
 
 
-def _call_upstream(
-    payload: dict[str, Any],
-) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    upstream_url = _upstream_url().strip()
-    if not upstream_url:
-        return None, _error_response(
-            status_code=503,
-            error="ocr_service_unreachable",
-            message="GLM_OCR_UPSTREAM_URL is empty",
-        )
-
-    try:
-        upstream_resp = requests.post(
-            upstream_url,
-            json=payload,
-            timeout=_timeout_seconds(),
-        )
-    except requests.Timeout:
-        return None, _error_response(504, "ocr_timeout", "Upstream OCR timeout")
-    except requests.RequestException as exc:
-        return None, _error_response(502, "ocr_service_unreachable", str(exc))
-
-    if upstream_resp.status_code != 200:
-        error_code = "ocr_inference_failed"
-        error_message = f"Upstream OCR status: {upstream_resp.status_code}"
+async def initialize(app):
+    while True:
         try:
-            upstream_payload = upstream_resp.json()
-            if isinstance(upstream_payload, dict):
-                raw_error = (
-                    upstream_payload.get("error_code")
-                    or upstream_payload.get("error")
-                    or upstream_payload.get("detail")
-                    or upstream_payload.get("message")
-                )
-                if raw_error:
-                    if str(raw_error).lower() == "oom":
-                        error_code = "oom"
-                    error_message = str(raw_error)
-        except ValueError:
-            if upstream_resp.text:
-                error_message = upstream_resp.text
-        return None, _error_response(
-            upstream_resp.status_code, error_code, error_message
-        )
-
+            preparation = model_preparation()
+            if preparation["status"] == "ready":
+                break
+            app.state.layout_status = preparation
+        except (OSError, KeyError, ValueError) as exc:
+            app.state.layout_status = {"status": "error", "message": str(exc)}
+        await asyncio.sleep(2)
+    app.state.layout_status = {"status": "loading", "message": "正在加载版面模型"}
     try:
-        upstream_payload = upstream_resp.json()
-    except ValueError:
-        return None, _error_response(
-            502, "ocr_inference_failed", "Invalid upstream payload"
+        app.state.pipeline = await asyncio.get_running_loop().run_in_executor(
+            app.state.worker, load_pipeline
         )
+    except Exception as exc:
+        logger.exception("Could not load the OCR layout pipeline")
+        app.state.layout_status = {"status": "error", "message": str(exc)}
+        return
+    app.state.layout_ready_at = time.monotonic()
+    app.state.layout_status = {"status": "ready"}
 
-    return _normalize_upstream_payload(upstream_payload), None
 
-
-def _prefix_error_with_page(
-    error_response: JSONResponse, page_number: int
-) -> JSONResponse:
+@asynccontextmanager
+async def lifespan(app):
+    # Initialize and run Paddle on the same dedicated thread. Health checks
+    # keep responding while a long parsing job owns the pipeline.
+    app.state.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr")
+    app.state.layout_status = {"status": "loading", "message": "正在加载本地模型"}
+    app.state.seen_vlm = False
+    app.state.serial = asyncio.Lock()
+    task = asyncio.create_task(initialize(app))
     try:
-        payload = json.loads(bytes(error_response.body).decode("utf-8"))
-    except Exception:
-        return error_response
-
-    if isinstance(payload, dict):
-        message = str(
-            payload.get("message") or payload.get("error") or "ocr_inference_failed"
-        )
-        payload["message"] = f"page_{page_number}: {message}"
-        return JSONResponse(status_code=error_response.status_code, content=payload)
-    return error_response
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        app.state.worker.shutdown(wait=True, cancel_futures=True)
 
 
-def _merge_page_results(
-    page_results: list[tuple[int, dict[str, Any]]],
-) -> dict[str, Any]:
-    if len(page_results) == 1:
-        _, result = page_results[0]
-        return result
-
-    markdown_parts = []
-    json_pages = []
-    for page_number, result in page_results:
-        markdown_parts.append(result.get("markdown_text") or "")
-        json_pages.append(
-            {
-                "page_number": page_number,
-                "data": result.get("json_data"),
-            }
-        )
-
-    merged_markdown = "\n\n".join(part for part in markdown_parts if part)
-    return {
-        "markdown_text": merged_markdown,
-        "json_data": {"pages": json_pages},
-    }
+app = FastAPI(title="PaddleOCR Document Service", version="2.0.0", lifespan=lifespan)
 
 
-def _normalize_upstream_payload(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        return {"markdown_text": "", "json_data": {}}
-
-    markdown_text = payload.get("markdown_text")
-    if markdown_text is None:
-        markdown_text = payload.get("markdown")
-    if markdown_text is None:
-        markdown_text = payload.get("markdown_result")
-    if markdown_text is None:
-        markdown_text = payload.get("text", "")
-    if not isinstance(markdown_text, str):
-        markdown_text = str(markdown_text)
-
-    json_data = payload.get("json_data")
-    if json_data is None:
-        json_data = payload.get("json")
-    if json_data is None:
-        json_data = payload.get("json_result")
-    if json_data is None:
-        json_data = payload.get("structured")
-    if json_data is None:
-        json_data = {}
-
-    return {
-        "markdown_text": markdown_text,
-        "json_data": json_data,
-    }
+def readiness(app):
+    layout = app.state.layout_status
+    if layout["status"] != "ready":
+        return layout
+    url = urlsplit(vlm_url())
+    try:
+        response = requests.get(f"{url.scheme}://{url.netloc}/health", timeout=2)
+        data = response.json()
+        if response.ok and data.get("status") == "ok":
+            features = capabilities()
+            if os.getenv("OCR_ROUTER_MODE", "false").lower() == "true":
+                models = requests.get(f"{url.scheme}://{url.netloc}/models", timeout=2)
+                models.raise_for_status()
+                states = {model["id"]: model["status"] for model in models.json().get("data", [])}
+                if "paddleocr-vl-1.6" not in states:
+                    return {"status": "error", "message": "推理服务缺少文档模型"}
+                if states["paddleocr-vl-1.6"].get("failed"):
+                    return {"status": "error", "message": "文档模型加载失败，请检查推理服务日志"}
+                spot = states.get("paddleocr-vl-1.6-spotting")
+                features["spotting"] = features["spotting"] and bool(spot) and not spot.get("failed")
+                if not any(state["value"] == "loaded" for state in states.values()) and not app.state.seen_vlm:
+                    return {"status": "loading", "message": "正在加载视觉模型"}
+            app.state.seen_vlm = True
+            return {"status": "ready", "model": "PaddleOCR-VL-1.6", "capabilities": features}
+        error = data.get("error") or {}
+        message = str(error.get("message", "") if isinstance(error, dict) else error)
+        if response.status_code == 503 and "loading" in message.lower():
+            return {"status": "loading", "message": "正在加载 OCR 识别模型"}
+        return {"status": "error", "message": message or f"推理服务返回 HTTP {response.status_code}"}
+    except (requests.RequestException, ValueError, AttributeError, KeyError, TypeError) as exc:
+        if not app.state.seen_vlm and time.monotonic() - app.state.layout_ready_at < 90:
+            return {"status": "loading", "message": "正在启动 OCR 推理服务"}
+        return {"status": "error", "message": f"OCR 推理服务不可达: {exc}"}
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health(request: Request):
+    result = readiness(request.app)
+    return JSONResponse(result, status_code=200 if result["status"] == "ready" else 503)
+
+
+def error_response(exc: ParseError):
+    return JSONResponse({"error": exc.code, "error_code": exc.code, "message": str(exc)},
+                        status_code=exc.status)
+
+
+async def read_upload(request, file):
+    extension = Path(file.filename or "").suffix.lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        raise ParseError(400, "invalid_file_type")
+    max_bytes = int(os.getenv("OCR_ADAPTER_MAX_UPLOAD_MB", "30")) * 1024 * 1024
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise ParseError(413, "file_too_large")
+    status = await asyncio.to_thread(readiness, request.app)
+    if status["status"] != "ready":
+        code = "ocr_model_loading" if status["status"] == "loading" else "ocr_service_unreachable"
+        raise ParseError(503, code, status.get("message"))
+    return content, extension
 
 
 @app.post("/v1/ocr/parse")
-async def parse_document(
-    file: UploadFile = File(...),
-    page_range: str | None = Form(None),
-    note: str | None = Form(None),
-    output_format: str | None = Form(None),
-):
-    filename = Path(file.filename or "upload").name
-    extension = Path(filename).suffix.lower()
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="invalid_file_type")
+async def parse(request: Request, file: UploadFile = File(...), page_range: str | None = Form(None),
+                note: str | None = Form(None), output_format: str | None = Form(None)):
+    try:
+        content, extension = await read_upload(request, file)
+        async with request.app.state.serial:
+            return await asyncio.get_running_loop().run_in_executor(
+                request.app.state.worker, parse_document, request.app.state.pipeline,
+                content, extension, page_range)
+    except ParseError as exc:
+        return error_response(exc)
+    finally:
+        await file.close()
 
-    content = await file.read()
-    await file.close()
-    if len(content) > _max_upload_mb() * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="file_too_large")
 
-    payload: dict[str, Any]
-    normalized: dict[str, Any] | None = None
-    if extension == ".pdf":
+@app.post("/v1/ocr/parse-stream")
+async def stream(request: Request, file: UploadFile = File(...), page_range: str | None = Form(None),
+                 options: str = Form("{}")):
+    try:
         try:
-            page_images = _pdf_to_page_images(content, page_range)
+            settings = validated_options(json.loads(options))
         except ValueError as exc:
-            error = str(exc)
-            if error in {
-                "invalid_pdf",
-                "invalid_page_range",
-                "page_range_out_of_bounds",
-            }:
-                return _error_response(400, error, error)
-            if error == "pdf_page_limit_exceeded":
-                return _error_response(413, error, error)
-            return _error_response(500, "pdf_processing_failed", error)
-        except Exception:
-            return _error_response(
-                500, "pdf_processing_failed", "pdf_processing_failed"
-            )
+            raise ParseError(400, "invalid_options") from exc
+        content, extension = await read_upload(request, file)
+    except ParseError as exc:
+        return error_response(exc)
+    finally:
+        await file.close()
 
-        page_results: list[tuple[int, dict[str, Any]]] = []
-        for page_number, data_uri in page_images:
-            payload = {"images": [data_uri]}
-            if note:
-                payload["note"] = note
-            if output_format:
-                payload["output_format"] = output_format
-            page_result, error_response = _call_upstream(payload)
-            if error_response is not None:
-                return _prefix_error_with_page(error_response, page_number)
-            if page_result is None:
-                return _error_response(
-                    500, "ocr_inference_failed", "ocr_inference_failed"
-                )
-            page_results.append((page_number, page_result))
+    async def runs():
+        state = request.app.state
+        loop = asyncio.get_running_loop()
+        async with state.serial:
+            iterator = parse_events(state.pipeline, content, extension, page_range, settings)
+            try:
+                while True:
+                    event = await loop.run_in_executor(state.worker, next, iterator, None)
+                    if event is None:
+                        break
+                    yield json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+            except Exception as exc:
+                error = exc if isinstance(exc, ParseError) else inference_error(exc)
+                logger.exception("OCR stream failed")
+                yield json.dumps({"event": "error", "error_code": error.code, "message": str(error)}, ensure_ascii=False) + "\n"
+            finally:
+                # Serialize teardown with any in-flight native predict on disconnect.
+                await loop.run_in_executor(state.worker, iterator.close)
+    return StreamingResponse(runs(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
 
-        normalized = _merge_page_results(page_results)
-    else:
-        content_type = _resolve_content_type(filename, file.content_type)
-        encoded = base64.b64encode(content).decode("ascii")
-        data_uri = f"data:{content_type};base64,{encoded}"
-        payload = {"images": [data_uri]}
-        if note:
-            payload["note"] = note
-        if output_format:
-            payload["output_format"] = output_format
-        normalized, error_response = _call_upstream(payload)
-        if error_response is not None:
-            return error_response
 
-    if normalized is None:
-        return _error_response(500, "ocr_inference_failed", "ocr_inference_failed")
+def region_prediction(pipeline, content, extension, mode):
+    if extension == ".pdf":
+        raise ParseError(400, "invalid_region_image", "区域识别需要裁片或单页图像")
+    with closing(page_images(content, extension, None)) as images:
+        _, image, width, height = next(images)
+        try:
+            return recognize_region(pipeline, image, mode, (width, height))
+        except ParseError:
+            raise
+        except Exception as exc:
+            raise inference_error(exc) from exc
 
-    normalized["meta"] = {"source": "glm-ocr-adapter"}
-    return normalized
+
+@app.post("/v1/ocr/region")
+async def region(request: Request, file: UploadFile = File(...), mode: str = Form(...)):
+    try:
+        content, extension = await read_upload(request, file)
+        async with request.app.state.serial:
+            return await asyncio.get_running_loop().run_in_executor(
+                request.app.state.worker, region_prediction, request.app.state.pipeline, content, extension, mode)
+    except ParseError as exc:
+        return error_response(exc)
+    finally:
+        await file.close()
